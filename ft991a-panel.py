@@ -504,6 +504,7 @@ class Node:
         self.out_peak = 0
         self.tap = None    # panel addition: a function that also receives every played frame
         self.nr = None     # panel addition: noise reduction for the direct playback path
+        self.rxf = None    # panel addition: the receive audio filter, for the direct playback path
         self.mix_mic = False                   # panel addition: the microphone drives the sending,
         self.cable_buf = bytearray()           # and what arrives on the capture device (a cable that
         self.cable_lock = threading.Lock()     # FreeDV writes to) is mixed in with it
@@ -631,6 +632,8 @@ class Node:
                 f = _apply_gain(f, self.out_gain)
             if self.nr is not None:
                 f = self.nr.process(f)
+            if self.rxf is not None:
+                f = self.rxf.process(f)
             outdata[:] = _dup_stereo(f) if self.out_ch == 2 else f
             p = _peak(f)
             if p > self.out_peak:
@@ -2713,11 +2716,22 @@ class KeyEventSender:
 # sidetone is simpler. Iambic A, iambic B and the straight key are offered; Ultimatic is not.
 
 KEYER_MODES = ("Iambic B", "Iambic A")
-KEYER_DEVICES = ("None", "HaliKey paddles", "HaliKey straight key")
+KEYER_DEVICES = ("None", "HaliKey paddles", "HaliKey straight key", "Vail adapter")
 KEYER_DEVICE_OLD = {"MIDI paddles": "HaliKey paddles", "MIDI straight key": "HaliKey straight key"}   # names saved before 1.6.0
 HALIKEY_DIT, HALIKEY_DAH = 20, 21          # the notes a HaliKey MIDI sends (its Monitor log showed 20 and 21)
 DIT_DOWN, DIT_UP, DAH_DOWN, DAH_UP = "dit_down", "dit_up", "dah_down", "dah_up"
 LOOKAHEAD = 0.003             # the next element is chosen this long before it starts
+# The Vail adapter (and the Vail Audio adapter) runs a keyer of its own and sends its keyed output as MIDI notes 0, 1
+# and 2: a note on is the key down and a note off is the key up, so its edges go straight to the keying daemon. The
+# Vail Audio adapter also makes its own sidetone, at once, so the panel's tone stays quiet while it keys. Its keyer
+# modes, in the order its firmware numbers them (the program change). Passthrough (0) would hand the raw paddles to a
+# software keyer and is not offered. The configuration it is sent follows W7DA's K4-Companion, as K3panel does.
+VAIL_NOTES = (0, 1, 2)
+VAIL_KEYER_MODES = ("Passthrough", "Straight Key (cootie)", "Bug (semi-automatic)", "Electric Bug", "Single Dot",
+                    "Ultimatic", "Plain Iambic", "Iambic A", "Iambic B", "Keyahead")
+VAIL_MODES_OFFERED = VAIL_KEYER_MODES[1:]
+VAIL_AUDIO_MARKER = "vail audio"     # a port whose name has this (any case) is a Vail Audio adapter: CC8 pitch, CC64 level
+VAIL_SIDETONE_SCALE = 0.7            # the adapter's sidetone against a full-scale tone, matched by ear (W7DA's value)
 MAX_BURST = 30.0              # a paddle held this long without a break is taken to be stuck, and let go
 
 
@@ -2728,6 +2742,57 @@ def sleep_until(when):
         if left <= 0:
             return
         time.sleep(left - 0.0015 if left > 0.003 else 0)
+
+
+class VailConfig:
+    """The MIDI messages that set up a Vail adapter (they go to its MIDI output). Each returns a list of messages."""
+
+    @staticmethod
+    def is_audio(port_name):
+        return VAIL_AUDIO_MARKER in (port_name or "").lower()
+
+    @staticmethod
+    def midi_mode():
+        return [[0xB0, 0, 0]]                              # CC0 = 0: MIDI mode
+
+    @staticmethod
+    def keyer_mode(mode):
+        idx = VAIL_KEYER_MODES.index(mode) if mode in VAIL_KEYER_MODES else VAIL_KEYER_MODES.index("Iambic B")
+        return [[0xC0, idx]]                               # program change: the keyer mode
+
+    @staticmethod
+    def speed(wpm):
+        """CC1: half a dit, in milliseconds (round((1200 / wpm) / 2), as W7DA's K4-Companion sends it)."""
+        wpm = max(5, min(99, int(wpm)))
+        return [[0xB0, 1, max(1, min(127, round(600 / wpm)))]]
+
+    @staticmethod
+    def pitch(hz, audio):
+        """A Vail Audio adapter takes its sidetone pitch on CC8 in tens of Hz (exact). Other Vail adapters take a MIDI
+        note on CC2, which rounds to the nearest semitone (600 Hz becomes note 74, 587 Hz)."""
+        hz = max(100, min(2000, int(hz)))
+        if audio:
+            return [[0xB0, 8, max(0, min(127, hz // 10))]]
+        note = round(69 + 12 * math.log2(hz / 440.0))
+        return [[0xB0, 2, max(0, min(127, note))]]
+
+    @staticmethod
+    def paddle_swap(reverse):
+        return [[0xB0, 3, 0x40 if reverse else 0]]
+
+    @staticmethod
+    def sidetone_level(percent, audio):
+        """CC64, Vail Audio only: half-dB steps below full scale, 127 full, 0 off. percent is the Volume slider."""
+        if not audio:
+            return []
+        level = max(0.0, min(1.0, percent / 100))
+        value = 0 if level <= 0 else max(1, min(127, round(127 + 40 * math.log10(level * VAIL_SIDETONE_SCALE))))
+        return [[0xB0, 64, value]]
+
+    @classmethod
+    def everything(cls, mode, wpm, hz, reverse, percent, audio):
+        return (cls.midi_mode() + cls.keyer_mode(mode) + cls.speed(wpm) + cls.pitch(hz, audio) +
+                cls.paddle_swap(reverse) + cls.sidetone_level(percent, audio))
 
 
 class Sidetone:
@@ -2811,6 +2876,7 @@ class Keyer:
         self.memory_percent = 33              # the dit memory delay, as W7DA's keyer calls it
         self.weighting = 1.0
         self.straight = False
+        self.local_tone = True                # False: the device makes its own sidetone (a Vail Audio adapter)
         self.set_speed(20)
         self.history = collections.deque(maxlen=128)
         self.stamps = {DIT_UP: 0.0, DAH_UP: 0.0, DIT_DOWN: 0.0, DAH_DOWN: 0.0}
@@ -2856,7 +2922,7 @@ class Keyer:
                         return
                     self.key_down = down
                     self.sender.edge(down, at=ts)
-                    if self.sidetone:
+                    if self.sidetone and self.local_tone:
                         self.sidetone.key(down)
             return
         with self.lock:
@@ -3406,8 +3472,10 @@ class MidiPaddles:
     REANCHOR = 1.0
     SETTLE = 0.5      # seconds after opening in which everything is ignored: some devices replay old events when connected
 
-    def __init__(self, keyer, dit_notes, dah_notes, helper=None, on_lost=None):
+    def __init__(self, keyer, dit_notes, dah_notes, helper=None, on_lost=None, device_timing=True):
         self.keyer, self.dit_notes, self.dah_notes = keyer, list(dit_notes), list(dah_notes)
+        self.device_timing = device_timing    # False: the message carries no timing of its own (a Vail adapter)
+        self.out_name = None                  # the MIDI output opened for configuration, if any
         self.helper, self._own_helper, self.on_lost = helper, helper is None, on_lost
         self.opened_at = 0.0
         self._hinted = 0.0
@@ -3429,6 +3497,17 @@ class MidiPaddles:
         else:
             self.helper.on_midi, self.helper.on_lost = self._from_helper, self._lost
         self.helper.request({"cmd": "open_in", "port": port_name}, "opened_in")
+
+    def open_output(self, port_name):
+        """Open the MIDI output that best matches the input's name (for configuring the device). Returns its name."""
+        self.out_name = self.helper.request({"cmd": "open_out", "port": port_name}, "opened_out").get("port")
+        return self.out_name
+
+    def send(self, messages):
+        """Send MIDI messages to the output (fire and forget). False if there is no output or the helper is gone."""
+        if self.helper is None or self.out_name is None:
+            return False
+        return all(self.helper.send({"cmd": "send", "m": list(m)}) for m in messages)
 
     def _from_helper(self, arrived, message, delta, label=None):
         try:
@@ -3472,7 +3551,12 @@ class MidiPaddles:
             self.delta = midi_delta
         else:
             self.delta += velocity / 1000
-        timestamp = self.device_timestamp(self.delta, arrived) if status in (0x90, 0x80) else None
+        if status not in (0x90, 0x80):
+            timestamp = None
+        elif self.device_timing:
+            timestamp = self.device_timestamp(self.delta, arrived)
+        else:                                            # its velocity is not a time: when it arrived is the best there is
+            timestamp = time.perf_counter() if arrived is None else arrived
         keyer = self.keyer
         if status in (0x90, 0x80) and note not in self.dit_notes and note not in self.dah_notes:
             if time.perf_counter() - self._hinted > 3.0:       # say it, not too often: it is the commonest reason for no keying
@@ -3530,6 +3614,10 @@ class CwKeyboard:
         self.dev_port = tk.StringVar(value=str(c.get("kport", "")))
         mode = c.get("kmode", KEYER_MODES[0])
         self.kmode = tk.StringVar(value=mode if mode in KEYER_MODES else KEYER_MODES[0])
+        vmode = c.get("vmode", "Iambic B")
+        self.vmode = tk.StringVar(value=vmode if vmode in VAIL_MODES_OFFERED else "Iambic B")    # the Vail adapter's own
+        self.kswap = tk.BooleanVar(value=bool(c.get("kswap", False)))
+        self.vail_audio = False               # the open device is a Vail Audio adapter: it makes the sidetone
         self.kmem = tk.StringVar(value=str(c.get("kmem", 33)))
         self.pitch = tk.StringVar(value=str(c.get("pitch", 600)))
         self.tone_vol = tk.IntVar(value=max(0, min(100, int(c.get("tone_vol", 70)))))
@@ -3597,7 +3685,7 @@ class CwKeyboard:
         self.test_key.grid(row=0, column=4, padx=(10, 0))
         self.test_key.bind("<ButtonPress-1>", self.on_key_press)
         self.test_key.bind("<ButtonRelease-1>", self.on_key_release)
-        kfr = ttk.LabelFrame(box, text="HaliKey MIDI key or paddles", padding=(6, 3))
+        kfr = ttk.LabelFrame(box, text="MIDI key or paddles (HaliKey, Vail adapter)", padding=(6, 3))
         kfr.grid(row=10, column=0, columnspan=5, sticky="ew", pady=(6, 0))
         ttk.Label(kfr, text="Device").grid(row=0, column=0, sticky="w")
         self.dev_cb = ttk.Combobox(kfr, textvariable=self.dev_type, values=KEYER_DEVICES, state="readonly", width=22)
@@ -3617,6 +3705,8 @@ class CwKeyboard:
         self.mem_entry.grid(row=2, column=3, sticky="w")
         for seq in ("<Return>", "<FocusOut>"):
             self.mem_entry.bind(seq, self.restart_if_armed, add="+")
+        self.swap_chk = ttk.Checkbutton(kfr, text="Swap paddles", variable=self.kswap, command=self.on_swap)
+        self.swap_chk.grid(row=2, column=4, sticky="w", padx=(6, 0))
         ttk.Label(kfr, text="Volume").grid(row=3, column=0, sticky="w")
         self.vol_scale = ttk.Scale(kfr, from_=0, to=100, variable=self.tone_vol, length=96,
                                    command=lambda v: self.on_volume())
@@ -3638,7 +3728,7 @@ class CwKeyboard:
         self.mon_btn = ttk.Button(kfr, text="Monitor", style="Compact.TButton", command=self.on_monitor)
         self.mon_btn.grid(row=5, column=0, sticky="w", pady=(4, 0))
         self.mon_help = ttk.Label(kfr, foreground="#666666", wraplength=330, justify="left",
-                                  text="Monitor keys nothing: it shows the notes the HaliKey sends when you press it.")
+                                  text="Monitor keys nothing: it shows the notes the device sends when you press it.")
         self.mon_help.grid(row=5, column=1, columnspan=4, sticky="w", padx=(6, 0), pady=(4, 0))
         ttk.Label(box, textvariable=self.status, foreground="#333333", wraplength=380,
                   justify="left").grid(row=11, column=0, columnspan=5, sticky="w", pady=(4, 0))
@@ -3663,16 +3753,20 @@ class CwKeyboard:
                     cw_macros=[m.get() for m in self.macros], cwd_host=self.host.get().strip(),
                     cwd_port=self.port.get().strip(), keyd_port=self.keyd_port.get().strip(),
                     keyd_token=self.sender.token, kdev=self.dev_type.get(), kport=self.dev_port.get(),
-                    kmode=self.kmode.get(), kmem=self.kmem.get(), pitch=self.pitch.get(),
+                    kmode=self.kmode.get(), vmode=self.vmode.get(), kswap=bool(self.kswap.get()),
+                    kmem=self.kmem.get(), pitch=self.pitch.get(),
                     tone_vol=self.tone_vol.get(), cw_more=bool(self.more_open.get()))
 
     def on_speed(self):
-        self.speed_lbl.configure(text=f"{int(round(self.wpm.get()))} wpm")
+        wpm = int(round(self.wpm.get()))
+        self.speed_lbl.configure(text=f"{wpm} wpm")
         if hasattr(self, "keyer"):
-            self.keyer.set_speed(int(round(self.wpm.get())))
+            self.keyer.set_speed(wpm)
+        self.vail_send(lambda: VailConfig.speed(wpm))          # the adapter keys at its own speed: keep it the same
 
     def on_volume(self):
         self.sidetone.set_volume_percent(self.tone_vol.get())
+        self.vail_send(lambda: VailConfig.sidetone_level(int(self.tone_vol.get()), self.vail_audio))
 
     def on_pitch(self):
         try:
@@ -3680,6 +3774,25 @@ class CwKeyboard:
         except ValueError:
             hz = 600
         self.sidetone.pitch = max(200, min(2000, hz))
+        self.vail_send(lambda: VailConfig.pitch(self.sidetone.pitch, self.vail_audio))
+
+    def on_swap(self):
+        """Swap paddles: a Vail adapter is told at once; a HaliKey is re-opened with its notes the other way round."""
+        if self.vail_open():
+            self.vail_send(lambda: VailConfig.paddle_swap(bool(self.kswap.get())))
+            self._armed_with = self.settings_key()
+        else:
+            self.restart_if_armed()
+
+    def vail_open(self):
+        """Is a Vail adapter open, with its MIDI output (so that it can be configured)?"""
+        src = getattr(self, "source", None)
+        return src is not None and getattr(src, "out_name", None) is not None and self.device_kind()["vail"]
+
+    def vail_send(self, make):
+        """Send the messages make() builds to the open Vail adapter, if there is one."""
+        if self.vail_open() and not self.source.send(make()):
+            self.panel.append_log("CW key: a setting could not be sent to the Vail adapter")
 
     def apply_more(self):
         """Show or hide what is below the More button: the Monitor and the notes at the bottom."""
@@ -3791,22 +3904,32 @@ class CwKeyboard:
 
     def device_kind(self):
         t = self.dev_type.get()
-        return dict(midi=t != "None", straight="straight" in t)
+        return dict(midi=t != "None", straight="straight" in t, vail=t.startswith("Vail"))
+
+    def apply_device(self):
+        """The Mode list belongs to the device: the panel's iambic A and B for a HaliKey, the adapter's own keyer modes
+        for a Vail adapter (which keys itself, so the dit memory is not used)."""
+        vail = self.device_kind()["vail"]
+        self.mode_cb.configure(textvariable=self.vmode if vail else self.kmode,
+                               values=VAIL_MODES_OFFERED if vail else KEYER_MODES, width=20 if vail else 10)
+        self.mem_entry.configure(state="disabled" if vail else "normal")
 
     def on_device_changed(self, event=None, refresh=True):
         if self.monitor is not None:
             self.stop_monitor()
+        self.apply_device()
         if event is not None and self.armed_var.get():
             self.panel.root.after_idle(self.restart_if_armed)
         if refresh:
-            self.refresh_ports()
+            self.refresh_ports(prefer=event is not None)
 
     def refresh_ports_now(self):
         self.refresh_ports(force=True)
 
-    def refresh_ports(self, force=False):
+    def refresh_ports(self, force=False, prefer=False):
         """The list of MIDI ports. It is built from a look at the system in a separate process, so the Refresh button and
-        opening the list look again (force): a device plugged in later appears."""
+        opening the list look again (force): a device plugged in later appears. prefer: the device type was just
+        changed, so a port of that kind (a HaliKey, a Vail adapter) replaces one of the other kind."""
         kind = self.device_kind()
         ports = MidiPaddles.ports(force=force) if kind["midi"] else []
         if kind["midi"] and MidiSupport.result is not None and not MidiSupport.result[0]:
@@ -3814,9 +3937,13 @@ class CwKeyboard:
             self.panel.append_log("CW key: " + MidiSupport.result[1])
         self.port_cb.configure(values=ports)
         current = self.dev_port.get().strip()
-        halikey = [x for x in ports if "halikey" in x.lower()]
-        if ports and not current:                             # an EMPTY port is filled in (the HaliKey if it is there) ...
-            self.dev_port.set(halikey[0] if halikey else ports[0])
+        words = ("vail", "qt py") if kind["vail"] else ("halikey",)   # a plain Vail adapter's port can be named after
+        mine = lambda name: any(w in name.lower() for w in words)       # its board, "QT Py M0"
+        likely = [x for x in ports if mine(x)]
+        if prefer and likely and not mine(current):           # the type changed: its own kind of port, if there is one
+            self.dev_port.set(likely[0])
+        elif ports and not current:                           # an EMPTY port is filled in (the device if it is there) ...
+            self.dev_port.set(likely[0] if likely else ports[0])
         elif len(ports) == 1 and current not in ports:        # ... and a port that is gone is replaced if exactly one is there
             self.dev_port.set(ports[0])
 
@@ -3833,7 +3960,7 @@ class CwKeyboard:
         if self.armed_var.get():
             return self.refuse("disarm first: the monitor and the keyer cannot both read the device", "Monitor not started")
         if not self.device_kind()["midi"]:
-            return self.refuse("choose the HaliKey device first", "Monitor not started")
+            return self.refuse("choose a MIDI device first", "Monitor not started")
         m = DeviceMonitor(self._report_from_thread)
         try:
             m.start_midi(self.dev_port.get().strip())
@@ -3843,7 +3970,7 @@ class CwKeyboard:
         self.monitor = m
         self.hinted_silence = False
         self.mon_btn.configure(text="Stop monitor")
-        self.status.set("Monitoring: press the HaliKey.")
+        self.status.set("Monitoring: press the key.")
 
     def stop_monitor(self):
         if self.monitor is not None:
@@ -3895,6 +4022,8 @@ class CwKeyboard:
             self.keyer_desc = "no device chosen (the Test key and the text only)"
             self._armed_with = self.settings_key()
             return True
+        if kind["vail"]:
+            return self.start_vail()
         k = self.keyer
         try:
             k.mode = self.kmode.get()
@@ -3902,6 +4031,8 @@ class CwKeyboard:
         except ValueError:
             return self.refuse("the dit memory must be a number of percent", "Keyer not started") and False
         k.straight = kind["straight"]
+        k.local_tone = True
+        self.vail_audio = False
         k.set_speed(int(round(self.wpm.get())))
         self.on_pitch()
         self.sidetone.failed = False                      # a new arming deserves a fresh try
@@ -3909,7 +4040,10 @@ class CwKeyboard:
             self.panel.append_log(f"CW key: {self.sidetone.error}")
             self.status.set(f"{self.sidetone.error}: you will key without a sidetone. Use SPOT to check the sound output.")
         try:
-            self.source = MidiPaddles(k, [HALIKEY_DIT], [] if kind["straight"] else [HALIKEY_DAH], on_lost=self._midi_lost)
+            dits, dahs = [HALIKEY_DIT], [HALIKEY_DAH]
+            if self.kswap.get() and not kind["straight"]:
+                dits, dahs = dahs, dits
+            self.source = MidiPaddles(k, dits, [] if kind["straight"] else dahs, on_lost=self._midi_lost)
             self.source.open(self.dev_port.get().strip())
         except Exception as exc:
             self.source = None
@@ -3920,6 +4054,46 @@ class CwKeyboard:
                            f"{'STRAIGHT KEY' if k.straight else k.mode}")
         self.panel.append_log(f"CW key: {self.dev_type.get()} on {self.dev_port.get()}, "
                               f"{'straight key' if k.straight else k.mode}; {int(round(self.wpm.get()))} wpm")
+        return True
+
+    def start_vail(self):
+        """A Vail adapter: it runs its own keyer (in the mode chosen here) and sends the keyed output as notes, whose
+        edges go straight to the keying daemon. Its MIDI output is opened to set it up: MIDI mode, the keyer mode,
+        the speed, the pitch, the paddle swap and (Vail Audio) the sidetone level. A Vail Audio adapter makes its own
+        sidetone, so the panel's tone is quiet while it keys; a plain Vail adapter has the panel's tone."""
+        k = self.keyer
+        k.straight = True                                 # the edges are already keyed: pass them through
+        k.set_speed(int(round(self.wpm.get())))
+        self.on_pitch()
+        port = self.dev_port.get().strip()
+        try:
+            self.source = MidiPaddles(k, VAIL_NOTES, [], on_lost=self._midi_lost, device_timing=False)
+            self.source.open(port)
+        except Exception as exc:
+            self.source = None
+            self.refuse(str(exc) or type(exc).__name__, "Device not opened")
+            return False
+        try:
+            out = self.source.open_output(port)
+        except Exception as exc:
+            out = None
+            self.panel.append_log(f"CW key: the Vail adapter's MIDI output was not opened ({exc}); it keys with the "
+                                  f"settings it already has")
+        self.vail_audio = VailConfig.is_audio(out or port)
+        k.local_tone = not self.vail_audio
+        if not self.vail_audio:
+            self.sidetone.failed = False
+            if not self.sidetone.start() and self.sidetone.error:
+                self.panel.append_log(f"CW key: {self.sidetone.error}")
+        hz, mode = self.sidetone.pitch, self.vmode.get()
+        if out is not None:
+            self.source.send(VailConfig.everything(mode, int(round(self.wpm.get())), hz, bool(self.kswap.get()),
+                                                   int(self.tone_vol.get()), self.vail_audio))
+        self._armed_with = self.settings_key()
+        tone = "the adapter makes the sidetone" if self.vail_audio else "the sidetone is the panel's"
+        self.keyer_desc = f"{'Vail Audio adapter' if self.vail_audio else 'Vail adapter'} on {port}: {mode} ({tone})"
+        self.panel.append_log(f"CW key: {self.keyer_desc}; {int(round(self.wpm.get()))} wpm, {hz} Hz"
+                              + ("" if out else "; NOT configured (no MIDI output)"))
         return True
 
     def stop_keyer(self):
@@ -3952,7 +4126,10 @@ class CwKeyboard:
         return (host[0], port) if host and 1024 <= port <= 65535 else None
 
     def settings_key(self):
-        return (self.dev_type.get(), self.dev_port.get().strip(), self.kmode.get(), self.kmem.get().strip())
+        if self.device_kind()["vail"]:                    # speed, pitch, volume and the swap are sent live
+            return (self.dev_type.get(), self.dev_port.get().strip(), self.vmode.get())
+        return (self.dev_type.get(), self.dev_port.get().strip(), self.kmode.get(), self.kmem.get().strip(),
+                bool(self.kswap.get()))
 
     def restart_if_armed(self, event=None):
         """The device and its settings are read when it is armed; a change while armed re-opens the device at once."""
@@ -4054,7 +4231,7 @@ class CwKeyboard:
         m = self.monitor
         if m is not None and m.count == 0 and not self.hinted_silence and time.perf_counter() - m.started > 6.0:
             self.hinted_silence = True
-            self.pending_status = ("Nothing received yet. Press the HaliKey. If it still shows nothing, unplug it, plug it in, "
+            self.pending_status = ("Nothing received yet. Press the key. If it still shows nothing, unplug it, plug it in, "
                                    "press Refresh, and start the Monitor again.")
         if self.pending_pitch:
             hz, self.pending_pitch = self.pending_pitch, None
@@ -4413,6 +4590,137 @@ class FunctionTab(ttk.Frame):
         self.commit(item, f"{value:0{item['width']}d}")
 
 
+class FilterTab(ttk.Frame):
+    """The receive audio filter (RxAudioFilter): a low cut and a high cut for each kind of mode, used on the audio you
+    listen to (never on the cable that FreeDV or WSJT-X reads). The settings for the radio's present mode are used,
+    and they change by themselves when the mode changes. The mouse wheel never moves a slider."""
+
+    def __init__(self, parent, panel):
+        super().__init__(parent, padding=(6, 4))
+        self.panel = panel
+        saved = panel.cfg.get("rx_filters")
+        saved = saved if isinstance(saved, dict) else {}
+        self.rows = {}
+        self.current = "?"                    # the group in effect ("?" until the first look at the mode)
+        self.status = tk.StringVar()
+        ttk.Label(self, wraplength=430, justify="left", foreground="#666666", text=(
+            "A band-pass filter on the audio you hear (not on the cable that FreeDV or WSJT-X reads). "
+            "It follows the radio's mode.")).grid(row=0, column=0, columnspan=6, sticky="w", pady=(0, 6))
+        for col, text in ((0, "Mode"), (1, "On"), (2, "Low cut"), (4, "High cut")):
+            ttk.Label(self, text=text).grid(row=1, column=col, sticky="w", padx=(0, 4))
+        for i, (name, _modes, (on, low, high), lr, hr) in enumerate(FILTER_GROUPS):
+            sv = saved.get(name) if isinstance(saved.get(name), dict) else {}
+            try:
+                low, high, on = int(sv.get("low", low)), int(sv.get("high", high)), bool(sv.get("on", on))
+            except (TypeError, ValueError):
+                pass
+            v = dict(on=tk.BooleanVar(value=on), low=tk.IntVar(value=max(lr[0], min(lr[1], low))),
+                     high=tk.IntVar(value=max(hr[0], min(hr[1], high))), lr=lr, hr=hr)
+            r = 2 + i
+            v["name"] = ttk.Label(self, text=name, width=7)
+            v["name"].grid(row=r, column=0, sticky="w")
+            ttk.Checkbutton(self, variable=v["on"], command=lambda n=name: self.changed(n, None)).grid(row=r, column=1)
+            for key, col, rng in (("low", 2, lr), ("high", 4, hr)):
+                sc = ttk.Scale(self, from_=rng[0], to=rng[1], variable=v[key], length=120,
+                               command=lambda _v, n=name, k=key: self.changed(n, k))
+                sc.grid(row=r, column=col, sticky="w", pady=1)
+                for seq in ("<MouseWheel>", "<Button-4>", "<Button-5>"):
+                    sc.bind(seq, lambda e: "break")              # the wheel must never change a setting
+                sc.bind("<ButtonRelease-1>", lambda e: self.panel.save_cfg(), add="+")
+                v[key + "_lbl"] = ttk.Label(self, width=8)
+                v[key + "_lbl"].grid(row=r, column=col + 1, sticky="w", padx=(4, 10))
+            self.rows[name] = v
+            self.show(name)
+        bf = ttk.Frame(self)
+        bf.grid(row=2 + len(FILTER_GROUPS), column=0, columnspan=6, sticky="w", pady=(6, 0))
+        ttk.Button(bf, text="Defaults", style="Compact.TButton", command=self.defaults).grid(row=0, column=0)
+        ttk.Label(self, textvariable=self.status, foreground="#333333", wraplength=430, justify="left").grid(
+            row=3 + len(FILTER_GROUPS), column=0, columnspan=6, sticky="w", pady=(6, 0))
+        self.refresh()
+
+    @staticmethod
+    def group_of(mode):
+        for name, modes, *_rest in FILTER_GROUPS:
+            if mode in modes:
+                return name
+        return None
+
+    def values(self, name):
+        v = self.rows[name]
+        return bool(v["on"].get()), int(round(float(v["low"].get()))), int(round(float(v["high"].get())))
+
+    def show(self, name):
+        v = self.rows[name]
+        _on, low, high = self.values(name)
+        v["low_lbl"].configure(text="none" if low <= 20 else f"{low} Hz")
+        v["high_lbl"].configure(text=f"{high / 1000:g} kHz" if high >= 2000 else f"{high} Hz")
+        v["name"].configure(text=("\u25b8 " if name == self.current else "") + name)
+
+    def changed(self, name, which):
+        """A slider moved or the check box changed: round, keep the band at least FILTER_MIN_WIDTH wide (the slider
+        that moved gives way), show it, and use it at once if it is the mode in effect."""
+        v = self.rows[name]
+        _on, low, high = self.values(name)
+        low = int(round(low / 10.0)) * 10
+        high = int(round(high / (50.0 if high >= 2000 else 10.0))) * (50 if high >= 2000 else 10)
+        if which == "low" and low > high - FILTER_MIN_WIDTH:
+            low = high - FILTER_MIN_WIDTH
+        elif which == "high" and high < low + FILTER_MIN_WIDTH:
+            high = low + FILTER_MIN_WIDTH
+        v["low"].set(max(v["lr"][0], min(v["lr"][1], low)))
+        v["high"].set(max(v["hr"][0], min(v["hr"][1], high)))
+        self.show(name)
+        if name == self.current:
+            self.apply()
+        if which is None:
+            self.panel.save_cfg()
+
+    def defaults(self):
+        for name, _modes, (on, low, high), _lr, _hr in FILTER_GROUPS:
+            v = self.rows[name]
+            v["on"].set(on)
+            v["low"].set(low)
+            v["high"].set(high)
+            self.show(name)
+        self.apply()
+        self.panel.save_cfg()
+
+    def apply(self):
+        """Give the filter the settings of the mode in effect (or let everything through), and say what it does."""
+        name, rxf = self.current, getattr(self.panel, "rxf", None)
+        on, low, high = self.values(name) if name in self.rows else (False, 0, 0)
+        if rxf is not None:
+            rxf.set_band(low, high, on)
+        if not (HAVE_NUMPY and AUDIO_OK):
+            text = "The filter needs numpy and the sounddevice package."
+        elif name not in self.rows:
+            text = "The radio's mode is not known yet: nothing is filtered."
+        elif not on:
+            text = f"{name}: off, everything is heard."
+        else:
+            text = f"{name}: {'no low cut' if low <= 20 else f'{low} Hz'} to {high} Hz."
+        if rxf is None and HAVE_NUMPY and AUDIO_OK:
+            text += " It works while the audio runs."
+        self.status.set(text)
+
+    def refresh(self, force=False):
+        """Called every tick: follow the radio's mode."""
+        group = self.group_of(self.panel.radio.snapshot().get("mode"))
+        if group != self.current or force:
+            old, self.current = self.current, group
+            for n in (old, group):
+                if n in self.rows:
+                    self.show(n)
+            self.apply()
+
+    def settings(self):
+        out = {}
+        for name in self.rows:
+            on, low, high = self.values(name)
+            out[name] = dict(on=on, low=low, high=high)
+        return out
+
+
 class MeterBar(tk.Canvas):
     def __init__(self, master, width=430, height=7):
         super().__init__(master, width=width, height=height, highlightthickness=1,
@@ -4680,6 +4988,88 @@ class SpectralNR:
         self.alpha_k = np.ones(self.bins)
         self.info = {}
         self.set_level(self.level)
+
+
+# ---- the receive audio filter: a band-pass, set per mode, on the audio you listen to ---------------------------
+# name, the radio's modes (as CAT names them), default (on, low cut, high cut), low cut range, high cut range
+FILTER_GROUPS = (
+    ("SSB", ("USB", "LSB"), (True, 100, 3000), (0, 1000), (1500, 5000)),
+    ("CW", ("CW", "CWR"), (True, 400, 800), (100, 1000), (300, 2000)),
+    ("AM", ("AM", "AMN"), (True, 100, 5000), (0, 1000), (2000, 10000)),
+    ("FM", ("FM", "FMN", "C4FM"), (False, 300, 3000), (0, 1000), (2000, 8000)),
+    ("Data", ("PKTUSB", "PKTLSB", "FM-D", "RTTY", "RTTYR"), (False, 100, 3000), (0, 1000), (1500, 5000)),
+)
+FILTER_MIN_WIDTH = 100        # Hz: the high cut is kept at least this far above the low cut
+
+
+class RxAudioFilter:
+    """A band-pass filter for mono 16-bit audio, in real time: what is below the low cut and above the high cut is
+    taken out. It is a linear-phase FIR (a windowed sinc, Kaiser window, 2047 taps: at 48 kHz the edges are about
+    100 Hz wide and the stop band is about 70 dB down), applied by FFT (overlap-save), so it does not colour or smear
+    what it passes. It delays the audio by half its length (about 21 ms at 48 kHz) whether it is on or off: off is a
+    filter that passes everything, so switching it, or moving a cut, never makes a click. A new setting is cross-faded
+    in over one block. set_band() may be called from any thread; process() runs on the audio thread and takes and
+    returns bytes of the same length."""
+
+    TAPS = 2047
+
+    def __init__(self, rate=48000):
+        self.rate = int(rate)
+        self.center = (self.TAPS - 1) // 2
+        self.hist = np.zeros(self.TAPS - 1)
+        self.taps = self._passthrough()
+        self.band = None                      # (low, high) in effect, or None: everything passes
+        self._pending = None
+        self._lock = threading.Lock()
+        self._spec = {}                       # FFT size -> the spectrum of self.taps
+
+    def _passthrough(self):
+        h = np.zeros(self.TAPS)
+        h[self.center] = 1.0
+        return h
+
+    def design(self, low, high):
+        """The taps of a band-pass from low to high Hz. A low cut of 20 Hz or less is no low cut; a high cut near
+        half the sample rate is no high cut."""
+        n = np.arange(self.TAPS) - self.center
+        lowpass = lambda fc: 2 * fc / self.rate * np.sinc(2 * fc / self.rate * n)
+        h = lowpass(high) if high < 0.49 * self.rate else self._passthrough()
+        if low > 20:
+            h = h - lowpass(low)
+        return h * np.kaiser(self.TAPS, 7.0)
+
+    def set_band(self, low=0, high=0, on=True):
+        """Filter from low to high Hz (on), or pass everything (on=False). Nothing happens if it is already so."""
+        band = (int(low), int(high)) if on else None
+        if band == self.band:
+            return
+        taps = self.design(*band) if band else self._passthrough()
+        with self._lock:
+            self.band, self._pending = band, taps
+
+    def _run(self, taps, spectrum, size, length):
+        return np.fft.irfft(spectrum * np.fft.rfft(taps, size), size)[self.TAPS - 1:self.TAPS - 1 + length]
+
+    def process(self, data):
+        x = np.frombuffer(data, dtype=np.int16).astype(np.float64)
+        length = len(x)
+        if length == 0:
+            return data
+        seg = np.concatenate((self.hist, x))
+        self.hist = seg[-(self.TAPS - 1):]
+        size = 1 << int(np.ceil(np.log2(len(seg))))
+        spectrum = np.fft.rfft(seg, size)
+        h = self._spec.get(size)
+        if h is None:
+            h = self._spec[size] = np.fft.rfft(self.taps, size)
+        y = np.fft.irfft(spectrum * h, size)[self.TAPS - 1:self.TAPS - 1 + length]
+        with self._lock:
+            new, self._pending = self._pending, None
+        if new is not None:                   # cross-fade from the old filter to the new one over this block
+            fade = np.linspace(0.0, 1.0, length)
+            y = y * (1.0 - fade) + self._run(new, spectrum, size, length) * fade
+            self.taps, self._spec = new, {}
+        return np.clip(np.rint(y), -32768, 32767).astype(np.int16).tobytes()
 
 
 class NoiseCalibrator:
@@ -4975,6 +5365,7 @@ class AudioPath:
         self.out_ch = 2 if stereo else 1
         self.sink = None                # a function that takes each captured frame (no output device)
         self.nr = None                  # noise reduction, for the receive path to the speakers
+        self.rxf = None                 # the receive audio filter, for the same path
         self.buf, self.lock, self.primed = bytearray(), threading.Lock(), False
         self.gain, self.peak, self.peak_in = 1.0, 0, 0     # peak_in: before the gain, peak: after
         self.underruns = self.dropped = self.in_blocks = self.out_blocks = 0
@@ -5057,6 +5448,8 @@ class AudioPath:
                 self.peak_in = p
             if self.nr is not None:                # noise reduction, before the volume
                 data = self.nr.process(data)
+            if self.rxf is not None:               # then the band-pass filter
+                data = self.rxf.process(data)
             if self.gain != 1.0:
                 data = _apply_gain(data, self.gain)
                 p = _peak(data)
@@ -5290,6 +5683,8 @@ class Panel:
         audio_tab.columnconfigure(1, weight=1)
         self.nb.add(audio_tab, text="Audio")
         self.build_audio(audio_tab)
+        self.filter_tab = FilterTab(self.nb, self)
+        self.nb.add(self.filter_tab, text="Filter")
 
         # ---- connection: two short rows
         f = ttk.Frame(main)
@@ -5641,6 +6036,7 @@ class Panel:
         self.a_tick, self.a_was_linked = 0, False
         self.a_detail_text = ""
         self.nr, self.nr_cal = None, NoiseCalibrator(self)      # noise reduction (when the audio runs)
+        self.rxf = None                                         # the receive audio filter (when the audio runs)
         self.nr_on = tk.BooleanVar(value=bool(self.cfg.get("nr_on", False)))   # shown on the Radio tab
         self.nr_level = tk.StringVar(value=str(int(self.cfg.get("nr_level", 8))))
         self.nr_status = tk.StringVar(value="")
@@ -6180,6 +6576,9 @@ class Panel:
             self.nr.enabled = self.nr_on.get()
             target = rx_router if rx_router is not None else node     # the speakers' path only:
             target.nr = self.nr                                       # not the cable that FreeDV reads
+            self.rxf = RxAudioFilter(rate)
+            target.rxf = self.rxf
+        self.filter_tab.refresh(force=True)
         self.refresh_nr_status()
         self.a_tx_cable = tx_cable
         self.mic_on = False
@@ -6252,6 +6651,7 @@ class Panel:
         if self.nr_cal.active:
             self.nr_cal.abort("the audio was stopped")
         self.nr = None
+        self.rxf = None
         parts = (self.rx_router, self.tx_router, self.audio_node)
         self.rx_router = self.tx_router = self.audio_node = None
         for part in parts:
@@ -7006,6 +7406,7 @@ class Panel:
                     band_memory=self.band_mem,
                     auto_connect=bool(self.cfg.get("auto_connect", True)),
                     **(self.cw_window.settings() if hasattr(self, "cw_window") else {}),
+                    **(dict(rx_filters=self.filter_tab.settings()) if hasattr(self, "filter_tab") else {}),
                     s9_raw=self.s9_raw if self.s9_calibrated else None)
         if self.audio_ready:
             data.update(audio_mode=self.audio_mode.get(),
@@ -7287,6 +7688,7 @@ class Panel:
         self.update_ptt()
         self.update_audio(now)
         self.nr_cal.step()
+        self.filter_tab.refresh()
         if self.nb.select() == str(self.function_tab):
             self.function_tab.refresh()
         self.cw_window.refresh()

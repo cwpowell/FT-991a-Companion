@@ -26,7 +26,8 @@ tag holds the source that was built into the installers of that release.
   K4Macro-Python by Charles W. Powell, NK8O, is used with Dale's permission. **The keyer section of
   `ft991a-panel.py`** (from the comment "the keyer: paddles and keys become key-down and key-up edges") is
   derived from it: the iambic A and B decision logic (`Keyer.choose_element` and `paddle_timestamps`), the way
-  a MIDI paddle's own timing and clock are used (`MidiPaddles`). They were rewritten for this program, which sends its elements to a keying daemon where
+  a MIDI paddle's own timing and clock are used (`MidiPaddles`), and the MIDI messages that set up a Vail adapter
+  (`VailConfig`, by way of K3panel). They were rewritten for this program, which sends its elements to a keying daemon where
   K4-Companion sends them to a K4, and uses a simpler sidetone. Dale's copyright notice stays on that
   section, as the GPL requires.
 - On the Keyboard page the Morse keying is done by **cwdaemon**, a separate program that the panel

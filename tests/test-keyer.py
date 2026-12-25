@@ -193,3 +193,37 @@ for text, wpm in (("PARIS PARIS", 20), ("CQ CQ DE NK8O NK8O K", 25), ("TU 73 DE 
     print(f"   {text!r} at {wpm} wpm: {len(mine)} edges, {mt:.3f} s", ok(mine == theirs and abs(mt - tt) < 1e-12))
 ev, total = fp.cw_morse_events("PARIS PARIS", 20)
 print("   'PARIS PARIS' at 20 wpm takes", round(total, 3), "s (standard 96 dots x 60 ms = 5.760 s)", ok(abs(total - 5.76) < 1e-9))
+
+print("--- 12. the Vail adapter: it keys itself, so its notes go straight through; it is set up over its MIDI output")
+V = fp.VailConfig
+print("   CC1 speed at 20 wpm is half a dit (30 ms):", V.speed(20), ok(V.speed(20) == [[0xB0, 1, 30]]))
+print("   Vail Audio pitch is CC8 in tens of Hz (600 Hz -> 60):", V.pitch(600, True), ok(V.pitch(600, True) == [[0xB0, 8, 60]]))
+print("   other Vail pitch is a MIDI note on CC2 (600 Hz -> 74):", V.pitch(600, False), ok(V.pitch(600, False) == [[0xB0, 2, 74]]))
+print("   keyer modes by the firmware's numbers (Iambic B = 8, Straight Key = 1):", V.keyer_mode("Iambic B"), V.keyer_mode("Straight Key (cootie)"),
+      ok(V.keyer_mode("Iambic B") == [[0xC0, 8]] and V.keyer_mode("Straight Key (cootie)") == [[0xC0, 1]] and V.keyer_mode("nonsense") == [[0xC0, 8]]))
+print("   Passthrough is not offered (only the modes in which the adapter keys itself):", ok("Passthrough" not in fp.VAIL_MODES_OFFERED))
+print("   paddle swap is CC3 64 / 0:", V.paddle_swap(True), V.paddle_swap(False), ok(V.paddle_swap(True) == [[0xB0, 3, 64]] and V.paddle_swap(False) == [[0xB0, 3, 0]]))
+lv = [V.sidetone_level(p, True)[0][2] for p in (0, 25, 70, 100)]
+print("   sidetone level CC64 (Vail Audio only): 0% off, rising, 100% just under full:", lv, "| plain Vail:", V.sidetone_level(70, False),
+      ok(lv[0] == 0 and lv[0] < lv[1] < lv[2] < lv[3] <= 127 and V.sidetone_level(70, False) == []))
+print("   the whole set-up starts with MIDI mode (CC0 0):", V.everything("Iambic B", 20, 600, False, 70, True)[0], ok(V.everything("Iambic B", 20, 600, False, 70, True)[0] == [0xB0, 0, 0]))
+print("   a Vail Audio adapter is known by its port name:", V.is_audio("Vail Audio Adapter 0"), V.is_audio("Vail Adapter"), ok(V.is_audio("Vail Audio Adapter 0") and not V.is_audio("Vail Adapter")))
+cap = Cap(); m = fp.MidiPaddles(cap, fp.VAIL_NOTES, [], device_timing=False)
+t0 = time.perf_counter(); m.handle([0x90, 1, 127], 0.0, t0); m.handle([0x80, 1, 64], 0.0, t0 + 0.07)
+print("   its velocity is not a time: edges are stamped when they arrived:", [(e, round((t - t0) * 1000)) for e, t in cap.ev], ok([round((t - t0) * 1000) for _, t in cap.ev] == [0, 70]))
+snd, tone = FakeSender(), FakeTone(); k = fp.Keyer(snd, tone); k.straight = True; k.local_tone = False
+k.paddle(D, T); k.paddle(U, T + 0.06)
+print("   a Vail Audio adapter makes its own sidetone: the edges go out, the panel's tone stays quiet:", [d for _, d in snd.edges], tone.log,
+      ok([d for _, d in snd.edges] == [True, False] and tone.log == [])); k.close()
+import tempfile as _tf
+log = os.path.join(_tf.mkdtemp(), "out.jsonl")
+os.environ.update(FT991A_FAKE_RTMIDI="ok", FT991A_FAKE_PORTS_IN=json.dumps(["HaliKey MIDI", "Vail Audio Adapter"]),
+                  FT991A_FAKE_PORTS_OUT=json.dumps(["HaliKey MIDI", "Vail Audio Adapter"]), FT991A_FAKE_LOG=log)
+k = K(); m = fp.MidiPaddles(k, fp.VAIL_NOTES, [], device_timing=False); m.open("Vail Audio Adapter"); out = m.open_output("Vail Audio Adapter")
+sent = V.everything("Iambic B", 25, 650, True, 70, V.is_audio(out)); m.send(sent); time.sleep(0.5)
+got = [json.loads(x) for x in open(log, encoding="utf-8")] if os.path.exists(log) else []
+print("   the helper opens the output that matches the input:", out, ok(out == "Vail Audio Adapter"))
+print("   and the set-up reaches it, in order:", [g["m"] for g in got], ok([g["m"] for g in got] == sent and all(g["out"] == 1 for g in got)))
+time.sleep(0.2); emit(m.helper, [([0x90, 0, 127], 0.0), ([0x80, 0, 0], 0.0)])
+print("   its keyed notes come back as key down and up:", [e for e, _ in k.events], ok([e for e, _ in k.events] == [fp.DIT_DOWN, fp.DIT_UP])); m.close()
+for key in ("FT991A_FAKE_RTMIDI", "FT991A_FAKE_PORTS_IN", "FT991A_FAKE_PORTS_OUT", "FT991A_FAKE_LOG"): os.environ.pop(key, None)

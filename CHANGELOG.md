@@ -1,5 +1,30 @@
 # Changelog
 
+## Unreleased
+
+- **A Filter tab: a band-pass filter on the receive audio, set for each mode.** A low cut and a high cut for SSB
+  (default 100 Hz to 3 kHz), CW (400 to 800 Hz), AM (100 Hz to 5 kHz, up to 10 kHz), FM and Data (off by default);
+  the settings for the radio's present mode are used and follow it when it changes. It works on the audio to your
+  speakers only (never the cable that FreeDV or WSJT-X reads), after the noise reduction. It is a linear-phase FIR
+  (2047 taps, Kaiser window, by FFT): edges about 100 Hz wide, about 70 dB of rejection, no colouring, and a fixed
+  21 ms delay whether it is on or off, so switching or moving a cut never clicks (a change is cross-faded over one
+  10 ms block). It costs well under 0.1 ms per block. Suggested after the hiss above the passband was found to be
+  what sounded rough: a recording at the server showed the radio's audio itself was clean (peaks at -19 dBFS, no
+  clipping, distortion products about 38 dB down). New test: `tests/test-rx-filter.py`.
+- **The Vail adapter and the Vail Audio adapter can key the radio** (CW window, **MIDI key or paddles** box, device
+  **Vail adapter**). The adapter runs its own keyer, in one of its own modes chosen in **Mode**, and sends its keyed
+  output as notes 0, 1 and 2; each edge goes straight to the keying daemon, stamped when it arrived (the adapter puts
+  no timing in its messages). When armed, the panel sets the adapter up over its MIDI output as K3panel and W7DA's
+  K4-Companion do (MIDI mode, keyer mode, speed on CC1, paddle swap on CC3; pitch on CC8 in tens of Hz for a Vail
+  Audio adapter, or as a MIDI note on CC2 for others; the Vail Audio's sidetone level on CC64), and Speed, Pitch,
+  Volume and Swap paddles are sent again at once when changed. A Vail Audio adapter makes its own sidetone, so the
+  panel's tone stays quiet while it keys. Passthrough is not offered.
+- **Swap paddles** check box, for the HaliKey paddles too.
+- The box is now called **MIDI key or paddles**; the port list prefers a port of the chosen kind (HaliKey, or Vail /
+  `QT Py M0`) when the device type is changed.
+- New checks in `tests/test-keyer.py` (section 12): the set-up messages, the output reaching the device through the
+  helper process, edges passed straight through, and the panel's tone kept quiet for a Vail Audio adapter.
+
 ## 1.7.1
 
 - **Noise reduction now recovers at once after CW (and PTT, Tune) transmitting.** After calibration the noise profile

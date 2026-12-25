@@ -6,7 +6,7 @@ Tools for operating a Yaesu FT-991A from another computer over a network such as
 [Tailscale](https://tailscale.com), or from the same computer:
 
 - **`ft991a-panel.py`** is a compact control panel with a **Radio** tab, an **Audio** tab, a
-  **Function** tab and a **Menu** tab.
+  **Filter** tab, a **Function** tab and a **Menu** tab.
 - **`audio-bridge.py`** is a UDP audio bridge that carries the radio's USB audio and your
   transmit audio, for voice and for [FreeDV](https://freedv.org).
 
@@ -45,6 +45,19 @@ The screenshots were taken against the simulated radio in this repository.
   retunes back; PTT and Tune are refused while it is away. Needs numpy.
 - A **Hide log** button, for a shorter window.
 
+**Filter tab**
+
+- A band-pass filter on the receive audio you listen to, with a **low cut** and a **high cut** for each kind of
+  mode: SSB (default 100 Hz to 3 kHz), CW (400 to 800 Hz), AM (100 Hz to 5 kHz, and it opens to 10 kHz for a
+  strong broadcast), FM and Data (both off by default). The settings for the radio's present mode are used, and they
+  change by themselves when the mode changes (the mode in use is marked with ▸). Each mode has an **On** box, and
+  **Defaults** puts them all back. It cuts the hiss above the voice or the CW note without touching what you want
+  to hear.
+- It is never used on the cable that FreeDV or WSJT-X reads, only on what goes to your speakers or headphones.
+- It is a sharp linear-phase filter (edges about 100 Hz wide, about 70 dB down outside them), so it does not colour
+  the audio; moving a slider never clicks. It adds a fixed 21 ms of delay, on or off. Needs numpy, and works while
+  the audio runs.
+
 **Function tab**
 
 - The radio's front-panel functions in five small pages: **Receive** (preamp, attenuator, RF gain,
@@ -65,8 +78,9 @@ The screenshots were taken against the simulated radio in this repository.
   tells you when a message has finished, **Abort** stops it at once, and **Zero in** starts the radio's CW
   auto zero-in. It refuses unless the radio is in a CW mode and not transmitting. A **Key** row (**Arm**, and a
   **Test key** that you hold like a straight key) sends key-down and key-up to `keying-daemon.py` on the
-  radio's computer, which keeps their timing exactly. A **HaliKey MIDI key or paddles** box adds a keyer:
-  a HaliKey MIDI straight key or paddles, with iambic A or B, a dit memory, a sidetone with a volume of its own (played on the computer's default sound output), and
+  radio's computer, which keeps their timing exactly. A **MIDI key or paddles** box adds a keyer:
+  a HaliKey MIDI straight key or paddles, with iambic A or B, a dit memory, a sidetone with a volume of its own (played on the computer's default sound output), or
+  a **Vail adapter** (or **Vail Audio adapter**), which runs its own keyer and, on the Vail Audio, its own sidetone; and
   a **SPOT** button that holds the tone so that you can tune a signal to its pitch. Its iambic logic and its MIDI
   input handling come from W7DA's K4-Companion (see `NOTICE.md`).
 
@@ -216,11 +230,23 @@ window's text box works unchanged, and it also takes timestamped key events on p
 5. **In the CW window:** type the radio's computer in the address box (the text port stays 6789 and the
    daemon port 6790), tick **Arm**, and try the **Test key** on a dummy load.
 
-**The HaliKey MIDI.** In the **HaliKey MIDI key or paddles** box choose **HaliKey paddles** (iambic A or B) or
+**The HaliKey MIDI.** In the **MIDI key or paddles** box choose **HaliKey paddles** (iambic A or B) or
 **HaliKey straight key**, pick its port (**Refresh** looks again, and the HaliKey is chosen for you when it is
 there), then tick **Arm**. A HaliKey sends notes 20 (dit) and 21 (dah) and puts its own timing in the messages,
-which the panel uses. This is the only keying device the panel supports: serial keys and the Vail adapter were
-tried and removed in 1.6.0.
+which the panel uses. **Swap paddles** exchanges dit and dah. (Serial keys were tried and removed in 1.6.0.)
+
+**The Vail adapter and the Vail Audio adapter.** Choose **Vail adapter**, pick its port (a Vail port is chosen for
+you when it is there; a plain Vail adapter's port may be named after its board, `QT Py M0`), choose one of the
+adapter's own keyer modes in **Mode** (straight key, bug, electric bug, single dot, Ultimatic, plain iambic, iambic A
+or B, keyahead), then tick **Arm**. The adapter keys itself and sends its keyed output as MIDI notes 0, 1 and 2; the
+panel passes each key-down and key-up straight to the keying daemon, as it does for a straight key. When armed, the
+panel sets the adapter up over its MIDI output, the way W7DA's K4-Companion and K3panel do: MIDI mode, the keyer
+mode, the **Speed**, the **Pitch Hz** and **Swap paddles**, and the speed, pitch, swap and **Volume** are sent again
+the moment you change them. A **Vail Audio adapter** (its port name has "Vail Audio") takes the pitch exactly and
+makes its own sidetone at once, so the panel's tone stays quiet while it keys and **Volume** sets the adapter's
+sidetone level instead; other Vail adapters take the pitch to the nearest semitone and you hear the panel's tone.
+The dit memory is not used (the adapter's keyer has its own). Passthrough mode is not offered. If the adapter's
+MIDI output cannot be opened, it still keys, with the settings it already has, and the log says so.
 - **Changing anything while armed** (the device, the port, the mode, the dit memory) re-opens the device at once;
   the status line names what is armed, for example `HaliKey paddles on HaliKey MIDI: Iambic B`.
 - **Volume** is the sidetone's own volume (0 silences it), and **Pitch Hz** its pitch. **SPOT** holds the tone on,
