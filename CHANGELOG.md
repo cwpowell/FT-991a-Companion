@@ -2,6 +2,10 @@
 
 ## Unreleased
 
+- **The Mac build no longer uses Homebrew.** `packaging/build-macos.sh` builds the Opus library itself from Xiph's
+  release (1.6.1, checked against its published SHA-256), for macOS 11 and later (`OPUS_MIN_MACOS` changes that), on
+  Apple Silicon and Intel alike. Homebrew has dropped Intel Macs, and its Opus was built for the build machine's own
+  macOS. A finished Opus build is reused. Building by hand needs Apple's command line tools (`xcode-select --install`).
 - **A Filter tab: a band-pass filter on the receive audio, set for each mode.** A low cut and a high cut for SSB
   (default 100 Hz to 3 kHz), CW (400 to 800 Hz), AM (100 Hz to 5 kHz, up to 10 kHz), FM and Data (off by default);
   the settings for the radio's present mode are used and follow it when it changes. It works on the audio to your
