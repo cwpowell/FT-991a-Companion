@@ -1,7 +1,23 @@
 # Changelog
 
-## Unreleased
+## 1.8.0
 
+- **New: an optional TCI server, so WSJT-X (WSJT-Z), JTDX, loggers and other TCI programs can use the FT-991A through
+  the panel.** Turn it on in the **TCI** box at the bottom of the Audio tab (default port 40003; k3panel uses 40002 and
+  K4 Companion 40001). It listens on 127.0.0.1 only, so only programs on the same computer can connect, and it needs no
+  virtual audio cables or serial ports: the program gets the received audio from the panel's audio link and sends its
+  transmit audio back through it, and frequency, mode, split, power, PTT, S meter, power and SWR travel over the
+  panel's existing CAT link. Nothing changes on the radio's computer: the server and keying daemon are as before.
+  The code is in the new file `tcibridge.py`, which must sit next to `ft991a-panel.py` (the installers include it).
+- Safety: the panel's own PTT button stops a TCI transmission; the panel never keys the radio for a program while you
+  are keying (PTT, Tune, CW or calibration); a transmission ends if the program stops sending audio, if the program
+  disconnects, if the radio link drops, or after 31 minutes. The program's drive setting sets the radio's power
+  (5 to 100 W). The **TX level** slider scales the audio that the program sends.
+- A program can also ask for the receive bandwidth and set it (`rx_filter_band`; the nearest width the radio has in
+  that mode). FreeDV sets its own while its modem runs and then puts yours back. Needs the Raw CAT connection.
+- Needs the panel's Remote (server) audio running; a local sound card is not supported for TCI yet.
+- New tests: `tests/test-tcibridge.py` (the server) and `tests/test-tci-panel.py` (the panel's side).
+  Used on the air with FreeDV. Test into a dummy load first.
 - **The Mac build no longer uses Homebrew.** `packaging/build-macos.sh` builds the Opus library itself from Xiph's
   release (1.6.1, checked against its published SHA-256), for macOS 11 and later (`OPUS_MIN_MACOS` changes that), on
   Apple Silicon and Intel alike. Homebrew has dropped Intel Macs, and its Opus was built for the build machine's own

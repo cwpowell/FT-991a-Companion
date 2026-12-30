@@ -55,7 +55,7 @@ a = Analysis(
     binaries=binaries,
     # the licence files travel inside every packaged program (see license_dir() in the panel)
     datas=[(os.path.join(ROOT, name), "licenses") for name in ("LICENSE", "NOTICE.md", "THIRD-PARTY-LICENSES.txt")],
-    hiddenimports=["rtmidi"],      # the HaliKey MIDI (used only in the helper process)
+    hiddenimports=["rtmidi", "tcibridge"],      # the HaliKey MIDI (used only in the helper process)
     # numpy is needed (noise reduction); these are not, and leaving them out keeps the app smaller
     excludes=["matplotlib", "scipy", "pandas", "PIL"],
     noarchive=False,

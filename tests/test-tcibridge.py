@@ -1,0 +1,348 @@
+#!/usr/bin/env python3
+# FT-991A Companion
+# Copyright (C) 2026  Charles W. Powell, NK8O
+# SPDX-License-Identifier: GPL-3.0-or-later
+"""Tests for tcibridge.py with a stand-in radio, stand-in audio hooks and a raw WebSocket client.
+Needs numpy. No radio, sound card or Tk.
+
+    python3 tests/test-tcibridge.py          (a failure is reported with its name)
+"""
+import os, queue, socket, struct, sys, threading, time, unittest
+
+import numpy as np
+
+sys.path.insert(0, os.path.join(os.path.dirname(os.path.abspath(__file__)), ".."))
+from tcibridge import TciBridge, Resampler  # noqa: E402
+
+
+class Radio:
+    """What the panel's CatRadio offers; a setter only records, the test answers for the radio."""
+    can_vfo = can_split = True
+
+    def __init__(self):
+        self.state = dict(freq=14074000, freq_b=14076000, mode="USB", split=False, ptt=False, power_w=50)
+        self.connected, self.sent, self.keys_up = True, [], True
+
+    def snapshot(self): return dict(self.state)
+    def set_freq(self, which, hz): self.sent.append(("freq", which, hz))
+    def set_mode(self, ham): self.sent.append(("mode", ham))
+    def set_split(self, on): self.sent.append(("split", on))
+    def set_power(self, w): self.sent.append(("power", w))
+
+    def set_ptt(self, on):
+        self.sent.append(("ptt", on))
+        if self.keys_up or not on:
+            self.state["ptt"] = on
+
+
+class Host:
+    """The panel's audio hooks, with a 10 ms clock that sends one waiting frame per tick."""
+    rate, frame = 48000, 480
+
+    def __init__(self):
+        self.q, self.frames, self.taken = queue.Queue(), [], False
+        self.keying, self.audio_ok, self.refuse, self.ends = False, True, "", 0
+        self.watts, self.swr = 0.0, 1.0
+        self.width = 3200
+        self.run = True
+        threading.Thread(target=self.clock, daemon=True).start()
+
+    def clock(self):
+        while self.run:
+            time.sleep(0.01)
+            if self.taken:
+                try: self.frames.append(self.q.get_nowait())
+                except queue.Empty: self.frames.append(None)
+
+    def tx_begin(self):
+        if self.refuse: return self.refuse
+        self.taken = True
+        return ""
+
+    def tx_end(self):
+        self.taken = False; self.ends += 1
+        while not self.q.empty(): self.q.get_nowait()
+
+    def tx_push(self, pcm): self.q.put(pcm)
+    def tx_backlog(self): return self.q.qsize()
+    def tx_ok(self): return self.audio_ok
+    def meters(self): return (self.watts, self.swr)
+    def s_dbm(self): return -73
+    def operator_keying(self): return self.keying
+    def bandwidth(self): return self.width
+
+    def set_bandwidth(self, hz):
+        if self.width is None: return None           # FM, say: no adjustable width
+        self.width = min((1800, 2400, 2800, 3200), key=lambda w: abs(w - hz))
+        return self.width
+
+
+class Client:
+    def __init__(self, port, origin=None):
+        self.s = socket.create_connection(("127.0.0.1", port), 3)
+        self.s.sendall(("GET / HTTP/1.1\r\nHost: x\r\nUpgrade: websocket\r\nConnection: Upgrade\r\n"
+                        "Sec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\nSec-WebSocket-Version: 13\r\n"
+                        + (f"Origin: {origin}\r\n" if origin else "") + "\r\n").encode())
+        self.buf = b""; self.texts = []; self.bins = []; self.answer = True; self.phase = 0
+        self.lock = threading.Lock()
+        while b"\r\n\r\n" not in self.buf: self.buf += self.s.recv(4096)
+        self.head, _, self.buf = self.buf.partition(b"\r\n\r\n")
+        if b" 101 " in self.head: threading.Thread(target=self.read, daemon=True).start()
+
+    def send(self, op, data):
+        n = len(data); mask = b"\x01\x02\x03\x04"
+        if n < 126: head = bytes((0x80 | op, 0x80 | n))
+        else: head = bytes((0x80 | op, 0x80 | 126)) + struct.pack(">H", n)
+        body = (np.frombuffer(data, np.uint8) ^ np.resize(np.frombuffer(mask, np.uint8), n)).tobytes()
+        with self.lock: self.s.sendall(head + mask + body)
+
+    def text(self, s): self.send(1, s.encode())
+
+    def read(self):
+        try:
+            while True:
+                while len(self.buf) >= 2:
+                    n, at = self.buf[1] & 127, 2
+                    if n == 126: n, at = struct.unpack(">H", self.buf[2:4])[0], 4
+                    elif n == 127: n, at = struct.unpack(">Q", self.buf[2:10])[0], 10
+                    if len(self.buf) < at + n: break
+                    op, body = self.buf[0] & 15, self.buf[at:at + n]; self.buf = self.buf[at + n:]
+                    if op == 1: self.texts.append(body.decode())
+                    if op == 2: self.on_bin(body)
+                d = self.s.recv(65536)
+                if not d: return
+                self.buf += d
+        except OSError:
+            pass
+
+    def on_bin(self, body):
+        w = struct.unpack("<16I", body[:64])
+        if w[6] == 3:                        # TX_CHRONO: a 1500 Hz tone, as asked
+            if self.answer:
+                n = w[5] // 2
+                x = np.sin(2 * np.pi * 1500 * (np.arange(n) + self.phase) / w[1]); self.phase += n
+                self.send(2, struct.pack("<16I", 0, w[1], 3, 0, 0, w[5], 2, 2, *[0] * 8)
+                          + np.repeat(x, 2).astype("<f4").tobytes() + b"\x7f" * 64)   # trailing junk
+        else:
+            self.bins.append((w, np.frombuffer(body[64:], "<f4")))
+
+
+def until(f, t=3):
+    end = time.time() + t
+    while time.time() < end:
+        if f(): return True
+        time.sleep(0.01)
+    return False
+
+
+class Tci(unittest.TestCase):
+    def setUp(self):
+        self.radio, self.host, self.log = Radio(), Host(), []
+        self.tci = TciBridge(self.radio, self.host, log=self.log.append)
+        with socket.socket() as s: s.bind(("127.0.0.1", 0)); self.port = s.getsockname()[1]
+        self.tci.start(self.port)
+        self.c = Client(self.port)
+        self.assertTrue(until(lambda: "ready;" in self.c.texts))
+
+    def tearDown(self):
+        self.tci.stop(); self.host.run = False; self.c.s.close()
+
+    def keyed(self): return ("ptt", True) in self.radio.sent
+    def key(self):
+        self.c.text("audio_start:0;"); self.c.text("trx:0,true;")
+        self.assertTrue(until(lambda: "trx:0,true;" in self.c.texts))
+
+    def test_greeting(self):
+        for s in ("vfo:0,0,14074000;", "vfo:0,1,14076000;", "modulation:0,usb;", "start;", "trx:0,false;",
+                  "drive:50;", "device:FT-991A;", "audio_samplerate:48000;"):
+            self.assertIn(s, self.c.texts)
+
+    def test_web_pages_are_refused(self):
+        page = Client(self.port, "https://example.com")
+        self.assertIn(b" 403 ", page.head); page.s.close()
+
+    def test_frequency_set_without_flicker(self):
+        self.c.texts.clear(); self.c.text("vfo:0,0,7074000;")
+        self.assertTrue(until(lambda: ("freq", "A", 7074000) in self.radio.sent))
+        time.sleep(0.3)                      # the radio has not answered yet
+        self.assertEqual([t for t in self.c.texts if t.startswith("vfo:0,0")], ["vfo:0,0,7074000;"])
+        self.radio.state["freq"] = 7074000; time.sleep(0.2)
+        self.radio.state["freq"] = 7075000   # operator tunes
+        self.assertTrue(until(lambda: "vfo:0,0,7075000;" in self.c.texts))
+
+    def test_vfo_b_and_limits(self):
+        self.c.text("vfo:0,1,7080000;"); self.assertTrue(until(lambda: ("freq", "B", 7080000) in self.radio.sent))
+        n = len(self.radio.sent); self.c.text("vfo:0,0,10;vfo:0,0,900000000;vfo:1,0,7000000;"); time.sleep(0.2)
+        self.assertEqual(len(self.radio.sent), n)                      # out of range, or the wrong receiver
+
+    def test_ignored_frequency_is_put_right(self):
+        self.c.texts.clear(); self.c.text("vfo:0,0,7074000;")
+        self.assertTrue(until(lambda: "vfo:0,0,14074000;" in self.c.texts, 4))
+
+    def test_mode_and_split(self):
+        self.c.text("modulation:0,digu;"); self.assertTrue(until(lambda: ("mode", "PKTUSB") in self.radio.sent))
+        self.c.text("modulation:0,lsb;"); self.assertTrue(until(lambda: ("mode", "LSB") in self.radio.sent))
+        self.c.text("split_enable:0,true;"); self.assertTrue(until(lambda: ("split", True) in self.radio.sent))
+        self.radio.state["split"] = True
+        self.c.text("split_enable:0,false;"); self.assertTrue(until(lambda: ("split", False) in self.radio.sent))
+
+    def test_modes_from_the_radio(self):
+        for ham, tci in (("PKTLSB", "digl"), ("CWR", "cw"), ("AMN", "am"), ("C4FM", "nfm")):
+            self.radio.state["mode"] = ham
+            self.assertTrue(until(lambda: f"modulation:0,{tci};" in self.c.texts, 1), ham)
+
+    def test_receive_audio_and_a_missing_frame(self):
+        self.c.text("audio_start:0;"); self.assertTrue(until(lambda: "audio_start:0;" in self.c.texts))
+        pcm = lambda n: (3000 * np.sin(2 * np.pi * 1000 * (np.arange(480) + 480 * n) / 48000)).astype("<i2").tobytes()
+        for n in range(100): self.tci.rx_audio(None if n == 60 else pcm(n), 48000, 480)
+        self.assertTrue(until(lambda: len(self.c.bins) == 100)); time.sleep(0.1)
+        self.assertEqual(len(self.c.bins), 100)                        # the gap is filled, so no frame is short
+        y = np.concatenate([b for _, b in self.c.bins])[0::2]
+        self.assertEqual(len(y), 100 * 480)
+        clean = y[2000:2000 + 26000]
+        spec = np.abs(np.fft.rfft(clean * np.blackman(len(clean)))) ** 2
+        k = int(round(1000 * len(clean) / 48000)); tone = spec[k - 8:k + 9].sum()
+        self.assertGreater(10 * np.log10(tone / (spec.sum() - tone)), 55)
+        self.assertTrue(np.all(self.c.bins[60][1] == 0))               # silence where the frame was lost
+
+    def test_receive_at_another_rate(self):
+        self.c.text("audio_samplerate:12000;"); self.c.text("audio_start:0;")
+        self.assertTrue(until(lambda: "audio_start:0;" in self.c.texts))
+        for n in range(50): self.tci.rx_audio(np.zeros(480, "<i2").tobytes(), 48000, 480)
+        self.assertTrue(until(lambda: len(self.c.bins) == 50))
+        self.assertEqual(self.c.bins[0][0][1], 12000); self.assertEqual(self.c.bins[0][0][5], 240)
+
+    def test_no_receive_audio_unless_asked(self):
+        for n in range(10): self.tci.rx_audio(bytes(960), 48000, 480)
+        time.sleep(0.2); self.assertEqual(self.c.bins, [])
+
+    def test_transmit_audio(self):
+        self.key(); self.assertTrue(self.keyed()); self.assertTrue(self.host.taken)
+        time.sleep(2); self.c.text("trx:0,false;")
+        self.assertTrue(until(lambda: not self.radio.state["ptt"])); self.assertFalse(self.host.taken)
+        f = self.host.frames
+        first = next(i for i, x in enumerate(f) if x)
+        self.assertLess(first, 15); self.assertNotIn(None, f[first:-1])
+        x = np.frombuffer(b"".join(f[first + 5:-1]), "<i2").astype(float)
+        self.assertAlmostEqual(np.abs(x).max() / 32767, 0.5, delta=0.02)          # level 50%
+        spec = np.abs(np.fft.rfft(x * np.hanning(len(x)))) ** 2; k = int(round(1500 * len(x) / 48000))
+        self.assertGreater(10 * np.log10(spec[k - 4:k + 5].sum() / (spec.sum() - spec[k - 4:k + 5].sum())), 50)
+
+    def test_transmit_at_another_rate(self):
+        self.c.text("audio_samplerate:24000;"); self.key(); time.sleep(1.5); self.c.text("trx:0,false;")
+        self.assertTrue(until(lambda: not self.host.taken))
+        f = self.host.frames; first = next(i for i, x in enumerate(f) if x)
+        x = np.frombuffer(b"".join(f[first + 10:-1]), "<i2").astype(float)       # the tone, at 48 kHz again
+        spec = np.abs(np.fft.rfft(x * np.hanning(len(x)))) ** 2; k = int(round(1500 * len(x) / 48000))
+        self.assertGreater(10 * np.log10(spec[k - 4:k + 5].sum() / (spec.sum() - spec[k - 4:k + 5].sum())), 45)
+
+    def test_no_audio_taken_when_the_program_has_its_own(self):
+        self.c.text("trx:0,true;"); self.assertTrue(until(lambda: "trx:0,true;" in self.c.texts))
+        self.assertTrue(self.keyed()); self.assertFalse(self.host.taken)
+        self.c.text("trx:0,false;"); self.assertTrue(until(lambda: not self.radio.state["ptt"]))
+        self.assertEqual(self.host.ends, 0)
+
+    def test_mode_is_confirmed_before_keying(self):
+        self.c.text("modulation:0,digu;trx:0,true;"); time.sleep(0.1)
+        self.assertFalse(self.keyed())
+        self.radio.state["mode"] = "PKTUSB"
+        self.assertTrue(until(self.keyed, 0.3))
+
+    def test_power(self):
+        self.c.text("drive:30;")
+        self.assertTrue(until(lambda: ("power", 30) in self.radio.sent)); self.assertIn("drive:30;", self.c.texts)
+        self.radio.state["power_w"] = 30; time.sleep(0.2); self.c.texts.clear()
+        self.radio.state["power_w"] = 85               # turned at the radio
+        self.assertTrue(until(lambda: "drive:85;" in self.c.texts, 1))
+
+    def test_power_drag_and_limits(self):
+        for w in range(6, 100): self.c.text(f"drive:{w};")
+        self.c.text("drive:0,900;"); self.c.text("drive:1,5;"); self.c.text("drive:inf;"); self.c.text("drive:x;")
+        self.assertTrue(until(lambda: ("power", 100) in self.radio.sent)); time.sleep(0.4)
+        sets = [s for s in self.radio.sent if s[0] == "power"]
+        self.assertEqual(sets[-1], ("power", 100)); self.assertLess(len(sets), 5)
+        self.c.text("drive:1;"); self.assertTrue(until(lambda: ("power", 5) in self.radio.sent))   # the radio's minimum
+
+    def test_power_the_radio_refuses(self):
+        self.c.text("drive:80;"); self.radio.state["power_w"] = 12; self.c.texts.clear()
+        self.assertTrue(until(lambda: "drive:12;" in self.c.texts, 3))
+
+    def test_swr_only_while_transmitting(self):
+        self.host.watts, self.host.swr = 50.0, 1.35; time.sleep(0.2)
+        self.assertNotIn("tx_swr:1.4;", self.c.texts)
+        self.key(); self.host.swr = 1.6
+        self.assertTrue(until(lambda: "tx_swr:1.6;" in self.c.texts and "tx_power:50.0;" in self.c.texts))
+        self.c.texts.clear(); self.c.text("trx:0,false;")
+        self.assertTrue(until(lambda: "tx_swr:0.0;" in self.c.texts))
+
+    def test_bandwidth(self):
+        self.assertFalse([t for t in self.c.texts if t.startswith("rx_filter_band")])    # only if asked
+        self.c.text("rx_filter_band:0;")
+        self.assertTrue(until(lambda: "rx_filter_band:0,-100,3100;" in self.c.texts))
+        self.c.text("rx_filter_band:0,100,2900;")
+        self.assertTrue(until(lambda: "rx_filter_band:0,100,2900;" in self.c.texts))
+        self.assertEqual(self.host.width, 2800)
+        self.c.text("rx_filter_band:0,-2700,-300;")  # as some programs have it on lower sideband
+        self.assertTrue(until(lambda: self.host.width == 2400))
+        self.host.width = None; self.c.texts.clear()
+        self.c.text("rx_filter_band:0,100,2900;rx_enable:0,true;")
+        self.assertTrue(until(lambda: "rx_enable:0,true;" in self.c.texts))
+        self.assertFalse([t for t in self.c.texts if t.startswith("rx_filter_band")])
+
+    def test_smeter(self):
+        self.c.text("rx_smeter:0,0;"); self.assertTrue(until(lambda: "rx_smeter:0,0,-73;" in self.c.texts))
+
+    def test_unkeys_if_program_dies(self):
+        self.key(); self.c.s.shutdown(socket.SHUT_RDWR)
+        self.assertTrue(until(lambda: not self.radio.state["ptt"], 1)); self.assertFalse(self.host.taken)
+
+    def test_unkeys_if_audio_stops(self):
+        self.key(); time.sleep(0.5); self.c.answer = False
+        self.assertTrue(until(lambda: not self.radio.state["ptt"], 4)); self.assertFalse(self.host.taken)
+
+    def test_unkeys_if_the_panels_audio_stops(self):
+        self.key(); self.host.audio_ok = False
+        self.assertTrue(until(lambda: not self.radio.state["ptt"], 1))
+
+    def test_panel_stop_is_reported(self):
+        self.key(); self.c.texts.clear(); self.radio.state["ptt"] = False      # the operator unkeyed
+        self.assertTrue(until(lambda: "trx:0,false;" in self.c.texts, 4)); self.assertFalse(self.host.taken)
+
+    def test_radio_that_does_not_key(self):
+        self.radio.keys_up = False; self.c.text("audio_start:0;"); self.c.text("trx:0,true;")
+        self.assertTrue(until(self.keyed, 1)); self.assertIsNotNone(self.tci._tx)       # it did try
+        self.assertTrue(until(lambda: self.tci._tx is None, 4)); self.assertFalse(self.host.taken)
+        self.assertTrue(until(lambda: any("not transmitting" in m for m in self.log), 1))
+
+    def test_no_transmit_over_the_operator(self):
+        self.radio.state["ptt"] = True; self.c.texts.clear(); self.c.text("audio_start:0;trx:0,true;")
+        self.assertTrue(until(lambda: "trx:0,false;" in self.c.texts))
+        self.assertTrue(self.radio.state["ptt"]); self.assertFalse(self.host.taken); self.assertNotIn(("ptt", True), self.radio.sent)
+
+    def test_no_transmit_while_the_panel_is_keying(self):
+        self.host.keying = True; self.c.texts.clear(); self.c.text("audio_start:0;trx:0,true;")
+        self.assertTrue(until(lambda: "trx:0,false;" in self.c.texts)); self.assertFalse(self.keyed())
+
+    def test_no_transmit_when_the_panel_cannot_send_audio(self):
+        self.host.refuse = "the audio is not running"; self.c.texts.clear(); self.c.text("audio_start:0;trx:0,true;")
+        self.assertTrue(until(lambda: "trx:0,false;" in self.c.texts)); self.assertFalse(self.keyed())
+        self.assertTrue(until(lambda: any("audio is not running" in m for m in self.log), 1))
+
+    def test_radio_lost(self):
+        self.key(); self.radio.connected = False
+        self.assertTrue(until(lambda: "stop;" in self.c.texts and self.tci._tx is None))
+        self.c.text("trx:0,true;"); time.sleep(0.2)
+        self.assertIsNone(self.tci._tx)
+
+
+class Resample(unittest.TestCase):
+    def test_same_rate_is_untouched(self):
+        x = np.arange(100, dtype=np.float32); self.assertTrue(np.array_equal(Resampler(48000, 48000).process(x), x))
+
+    def test_lengths_over_blocks(self):
+        r = Resampler(12000, 48000); n = sum(len(r.process(np.zeros(120))) for _ in range(50))
+        self.assertEqual(n, 50 * 480)
+
+
+if __name__ == "__main__":
+    unittest.main(verbosity=1)

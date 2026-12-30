@@ -72,7 +72,7 @@ Meter values come from Hamlib's own calibration tables. If your wattmeter disagr
 "Cal PO" / "Cal SWR" while transmitting into a dummy load to add correction points.
 """
 APP_NAME = "FT-991a Companion"                   # shown in the title bar, --version and the report
-__version__ = "1.7.1"      # shown in the title bar; the installers and the report use it too
+__version__ = "1.8.0"      # shown in the title bar; the installers and the report use it too
 
 import argparse
 import json
@@ -503,6 +503,8 @@ class Node:
         self.in_peak = 0   # peak-hold levels; a GUI may reset these to 0
         self.out_peak = 0
         self.tap = None    # panel addition: a function that also receives every played frame
+        self.raw_tap = None   # panel addition (TCI): gets every frame from the jitter buffer, or None for a missing one
+        self.ext_tx = False   # panel addition (TCI): another source sends the transmit audio, so the microphone is ignored
         self.nr = None     # panel addition: noise reduction for the direct playback path
         self.rxf = None    # panel addition: the receive audio filter, for the direct playback path
         self.mix_mic = False                   # panel addition: the microphone drives the sending,
@@ -588,6 +590,8 @@ class Node:
 
     # ---- audio callbacks -------------------------------------------------
     def in_cb(self, indata, frames, t, status):
+        if self.ext_tx:
+            return
         data = bytes(indata)
         if self.mix_mic:                         # keep it for send_mic(); do not send it alone
             with self.cable_lock:
@@ -609,6 +613,8 @@ class Node:
         """Panel addition: queue one microphone frame for sending, mixed with the frame that
         arrived on the capture device (silence unless a program writes to that cable). The
         microphone's own clock drives the sending, so it never depends on the cable stream."""
+        if self.ext_tx:
+            return
         data = mic
         with self.cable_lock:
             cb = self.cable_buf
@@ -623,8 +629,22 @@ class Node:
             self.in_peak = p
         self.txq.put(data)
 
+    def tci_flush(self):
+        """Panel addition (TCI): empty the transmit queue, so that frames from another source start clean."""
+        try:
+            while True:
+                self.txq.get_nowait()
+        except queue.Empty:
+            pass
+
     def out_cb(self, outdata, frames, t, status):
         f = self.jb.pop()
+        raw = self.raw_tap
+        if raw is not None:
+            try:
+                raw(f)
+            except Exception:
+                pass
         if f is None:
             outdata[:] = self.silence_out
         else:
@@ -1039,6 +1059,7 @@ SEL_BLUE = "#cfe8ff"              # background of the selected VFO
 VFO_FONT = ("Helvetica", 18, "bold")   # the frequency digits
 POWER_WAIT = 1.4                  # seconds between the dummy data and PS0;/PS1; (radio wants 1 to 2)
 TUNE_TIMEOUT = 25.0               # seconds before a stuck tuning cycle is stopped
+TCI_PORT = 40003                  # TCI server for WSJT-X and others (local only); k3panel uses 40002, K4 Companion 40001
 STALE_AFTER = 3.0                 # seconds without any reply before values are greyed out
 REPLY_TIMEOUT = 4.0               # seconds to wait for rigctld to answer a command
 
@@ -5576,6 +5597,108 @@ class FreqDisplay(tk.Frame):
         self._step(+1 if up else -1)
 
 
+class RadioRef:
+    """The panel's radio, looked up each time it is used: the panel makes a new radio object when
+    the connection type changes, and the TCI server must always talk to the current one."""
+
+    def __init__(self, panel):
+        self._panel = panel
+
+    def __getattr__(self, name):
+        return getattr(self._panel.radio, name)
+
+
+class TciHost:
+    """What tcibridge.py needs from the panel's audio engine and meters. Its methods run on the
+    TCI server's own threads, so nothing here touches Tk: it uses the audio Node and values that
+    the panel's own tick stores."""
+
+    def __init__(self, panel):
+        self.p = panel
+
+    def _node(self):
+        return self.p.audio_node
+
+    @property
+    def rate(self):
+        n = self._node()
+        return int(n.args.rate) if n is not None else 48000
+
+    @property
+    def frame(self):
+        n = self._node()
+        return int(n.bs) if n is not None else 480
+
+    def tx_begin(self):
+        n = self._node()
+        if n is None:
+            return ("the panel's audio is not running (start it on the Audio tab; a local sound card is "
+                    "not supported for TCI yet)")
+        if n.args.rx_only:
+            return "the panel's audio is listen-only, so it has no way to send audio to the radio"
+        n.tci_flush()
+        n.ext_tx = True                      # the microphone and the cable stop here
+        return ""
+
+    def tx_end(self):
+        n = self._node()
+        if n is not None:
+            n.ext_tx = False
+            n.tci_flush()
+
+    def _bw_family(self):
+        r = self.p.radio
+        s = r.snapshot()
+        known = r.can_bw and r.connected and s["bw_idx"] is not None and s["narrow"] is not None
+        return (bw_family(s["mode"], s["data_mode"]) if known else None), s
+
+    def bandwidth(self):
+        fam, s = self._bw_family()
+        return bw_hz(fam, s["narrow"], s["bw_idx"]) if fam else None
+
+    def set_bandwidth(self, hz):
+        """The nearest width that the radio has in this mode."""
+        fam, s = self._bw_family()
+        if fam is None:
+            return None
+        hz = min(bw_steps(fam), key=lambda w: abs(w - hz))
+        narrow, idx = bw_plan(fam, hz, bool(s["narrow"]))
+        self.p.radio.set_bandwidth(narrow, idx, narrow != bool(s["narrow"]))
+        self.p.logq.put(f"TCI: bandwidth -> {hz} Hz")
+        return hz
+
+    def tx_push(self, pcm):
+        n = self._node()
+        if n is not None and n.ext_tx:
+            n.txq.put(pcm)
+
+    def tx_backlog(self):
+        n = self._node()
+        return n.txq.qsize() if n is not None else 0
+
+    def tx_ok(self):
+        return self._node() is not None
+
+    def meters(self):
+        return self.p.tci_meter
+
+    def s_dbm(self):
+        return self.p.s_meter_dbm()
+
+    def operator_keying(self):
+        p = self.p
+        s = p.radio.snapshot()
+        if p.ptt_down or s.get("tuning") or p.tune_deadline or p.nr_cal.active:
+            return True
+        kb = getattr(getattr(p, "cw_window", None), "kb", None)
+        if kb is not None:
+            try:
+                return bool(kb.sender.recently(1.0) or kb.link.waiting)
+            except Exception:
+                pass
+        return False
+
+
 class Panel:
     def __init__(self, root, args):
         self.root = root
@@ -6040,6 +6163,12 @@ class Panel:
         self.nr_on = tk.BooleanVar(value=bool(self.cfg.get("nr_on", False)))   # shown on the Radio tab
         self.nr_level = tk.StringVar(value=str(int(self.cfg.get("nr_level", 8))))
         self.nr_status = tk.StringVar(value="")
+        self.tci, self.tci_host, self.tci_meter = None, TciHost(self), (0.0, 1.0)
+        self.tci_on = tk.BooleanVar(value=bool(self.cfg.get("tci_on", False)))
+        self.tci_port = tk.StringVar(value=str(self.cfg.get("tci_port", TCI_PORT)))
+        self.tci_level = tk.DoubleVar(value=float(self.cfg.get("tci_level", 50)))
+        self.tci_status = tk.StringVar(value="Off")
+        self._tci_next = 0.0
         if not AUDIO_OK:
             ttk.Label(tab, justify="left", wraplength=380, text=(
                 "Audio streaming is not available:\n" + str(AUDIO_ERR) + "\n\nInstall the "
@@ -6219,10 +6348,133 @@ class Panel:
         ttk.Label(tab, text="Copies the settings, status and log, to paste into a message.",
                   foreground="#666666", wraplength=250, justify="left").grid(
             row=20, column=1, columnspan=2, sticky="w", padx=4, pady=(4, 0))
+        ttk.Separator(tab).grid(row=21, column=0, columnspan=3, sticky="ew", pady=6)
+        tf = ttk.Frame(tab)
+        tf.grid(row=22, column=0, columnspan=3, sticky="ew")
+        ttk.Label(tf, text="TCI for WSJT-X, JTDX and loggers", font=bold).grid(
+            row=0, column=0, columnspan=4, sticky="w")
+        self.tci_chk = ttk.Checkbutton(tf, text="Enable on port", variable=self.tci_on,
+                                       command=self.tci_toggle)
+        self.tci_chk.grid(row=1, column=0, sticky="w")
+        self.tci_port_e = ttk.Entry(tf, textvariable=self.tci_port, width=6)
+        self.tci_port_e.grid(row=1, column=1, padx=3)
+        ttk.Label(tf, text="TX level:").grid(row=2, column=0, sticky="w")
+        self.tci_scale = ttk.Scale(tf, from_=1, to=100, orient="horizontal", variable=self.tci_level,
+                                   command=self.tci_level_changed, length=150)
+        self.tci_scale.grid(row=2, column=1, columnspan=2, sticky="w", padx=3)
+        self.tci_lbl = ttk.Label(tf, text=f"{int(self.tci_level.get())}%", width=5)
+        self.tci_lbl.grid(row=2, column=3, sticky="w")
+        ttk.Label(tf, textvariable=self.tci_status, foreground="#666666", wraplength=380,
+                  justify="left").grid(row=3, column=0, columnspan=4, sticky="w", pady=(2, 0))
         self.a_hint.set(self.HINT_REMOTE if self.audio_mode.get() == "remote" else self.HINT_LOCAL)
         self.apply_adv_visibility()
+        if self.tci_on.get():
+            self.root.after(800, self.tci_toggle)         # it was on when the panel closed
         self.refresh_audio_devices(reinit=False)
         self.update_adv_states()
+
+    # ---- TCI server (tcibridge.py) ---------------------------------------------------------------
+    def tci_toggle(self):
+        """Start or stop the TCI server for other programs on this computer."""
+        if not self.tci_on.get():
+            self.tci_stop()
+            self.tci_status.set("Off")
+            return
+        if self.tci is not None:
+            return
+        try:
+            port = int(self.tci_port.get())
+            if not 1024 <= port <= 65535:
+                raise ValueError
+        except ValueError:
+            self.tci_on.set(False)
+            self.tci_status.set("The port must be a number from 1024 to 65535.")
+            return
+        try:
+            import tcibridge
+        except ImportError as exc:
+            self.tci_on.set(False)
+            self.tci_status.set(f"TCI is not available: tcibridge.py is missing ({exc}).")
+            return
+        if not HAVE_NUMPY:
+            self.tci_on.set(False)
+            self.tci_status.set("TCI needs numpy (pip install numpy).")
+            return
+        bridge = tcibridge.TciBridge(RadioRef(self), self.tci_host, log=self.logq.put)
+        bridge.level = max(0.01, min(1.0, float(self.tci_level.get()) / 100.0))
+        try:
+            bridge.start(port)
+        except OSError as exc:
+            self.tci_on.set(False)
+            self.tci_status.set(f"Could not start TCI on port {port}: {exc}")
+            self.append_log(f"TCI: could not listen on 127.0.0.1:{port}: {exc}")
+            return
+        self.tci = bridge
+        self.tci_port_e.configure(state="disabled")
+        self.append_log(f"TCI: listening on 127.0.0.1:{port} (only programs on this computer can connect)")
+        self.save_cfg()
+
+    def tci_stop(self):
+        bridge, self.tci = self.tci, None
+        if bridge is not None:
+            bridge.stop()
+            self.append_log("TCI: stopped")
+        try:
+            self.tci_port_e.configure(state="normal")
+        except (AttributeError, tk.TclError):
+            pass
+        n = self.audio_node
+        if n is not None and n.ext_tx:
+            n.ext_tx = False
+
+    def tci_level_changed(self, value=None):
+        v = int(round(float(self.tci_level.get())))
+        self.tci_lbl.configure(text=f"{v}%")
+        if self.tci is not None:
+            self.tci.level = max(0.01, min(1.0, v / 100.0))
+
+    def tci_transmitting(self):
+        return self.tci is not None and self.tci.transmitting()
+
+    def tci_rx_tap(self, frame, node):
+        """From the audio engine: every received frame, before volume and noise reduction."""
+        b = self.tci
+        if b is not None and node is self.audio_node:
+            b.rx_audio(frame, int(node.args.rate), int(node.bs))
+
+    def tci_refresh(self, now):
+        """About once a second: say what the TCI server is doing."""
+        if now < self._tci_next:
+            return
+        self._tci_next = now + 1.0
+        b = self.tci
+        if b is None:
+            return
+        n = b.client_count()
+        if b.transmitting():
+            text = "Transmitting for the connected program."
+        elif n == 0:
+            text = f"Listening on 127.0.0.1:{self.tci_port.get()}. No program is connected."
+        else:
+            audio = {"": "audio not requested", "ok": "receive audio flowing",
+                     "none": "receive audio requested, none arriving (is the audio running?)"}[b.audio_state()]
+            text = f"{n} program{'s' if n != 1 else ''} connected; {audio}."
+        if text != self.tci_status.get():
+            self.tci_status.set(text)
+
+    def s_meter_dbm(self):
+        """The S meter's reading in dBm (S9 = -73 dBm), for TCI."""
+        s = self.radio.snapshot()
+        if self.radio.units == "raw":
+            raw = s.get("s_raw")
+            if raw is None:
+                return -127
+            s9 = max(1, self.s9_raw)
+            if raw <= s9:
+                return -73 - 6 * (9 - 9.0 * raw / s9)
+            return -73 + 60.0 * (raw - s9) / max(1, 255 - s9)
+        db = s.get("s_db")
+        return -127 if db is None else -73 + db
 
     def audio_running(self):
         return (self.audio_node is not None or self.rx_router is not None
@@ -6552,6 +6804,7 @@ class Panel:
                     (self.append_log("Audio: not started automatically: " + err) if quiet else messagebox.showerror("Audio", err))
                     return
                 node = Node(args, False, log=log)
+                node.raw_tap = lambda f, n=node: self.tci_rx_tap(f, n)
                 if rx_router is not None:
                     node.tap = rx_router.feed
                 if tx_router is not None:
@@ -7232,6 +7485,9 @@ class Panel:
         if not self.radio.connected:
             self.append_log("PTT: not connected to the radio")
             return
+        if self.tci_transmitting():
+            self.tci.abort("the operator pressed PTT")      # the panel's PTT is also the stop button
+            return
         if self.radio.snapshot().get("tuning") or self.tune_deadline:
             self.append_log("PTT: the antenna tuner is tuning")
             return
@@ -7411,6 +7667,8 @@ class Panel:
         if self.audio_ready:
             data.update(audio_mode=self.audio_mode.get(),
                         nr_on=self.nr_on.get(), nr_level=int(self.nr_level.get()),
+                        tci_on=self.tci_on.get(), tci_port=self.tci_port.get().strip(),
+                        tci_level=int(round(self.tci_level.get())),
                         audio_all_devices=self.audio_all_devices.get(),
                         audio_host=self.audio_host.get().strip(), audio_codec=self.audio_codec.get(),
                         audio_port=self.audio_port.get(), audio_jitter=self.audio_jitter.get(),
@@ -7584,6 +7842,7 @@ class Panel:
             time.sleep(0.3)                          # let the release reach the radio first
         self.cw_window.shutdown()
         self.save_cfg()
+        self.tci_stop()
         self.audio_stop() if self.audio_running() else None
         self.radio.disconnect()
         self.root.destroy()
@@ -7610,6 +7869,7 @@ class Panel:
         except queue.Empty:
             pass
         now = time.time()
+        self.tci_refresh(now)
         s = self.radio.snapshot()
         connected = self.radio.connected
         fresh = connected and (now - s["last_rx"]) < STALE_AFTER
@@ -7785,6 +8045,7 @@ class Panel:
         else:
             self.bars["swr"].set(0, GREY)
             self.texts["swr"].set("--")
+        self.tci_meter = ((watts or 0.0) if live else 0.0, (ratio or 1.0) if live else 1.0)
         # ALC
         alc = held("alc", self.alc_fraction(s, raw_mode))
         if live:
