@@ -5,10 +5,16 @@
 The panel is moving to Qt 6, to look and work like K3panel. It is done in stages; `ft991a-panel.py` stays the program to
 use until everything has moved.
 
-- **New: `ft991a-companion.py`, with K3panel's CW window** (`ft991cwwin.py`): a grid of macros in named profiles, F1 to
-  F12, serial numbers with cut numbers, and CW, Edit and Settings tabs. The keying is the same as before, through
-  cwdaemon or `keying-daemon.py`, and the radio's break-in, break-in delay, APF and sidetone level can be set there. It
-  needs PyQt6. It connects to the radio and sends CW, and nothing else yet. New test: `tests/test-qt-cw.py`.
+- **New: `ft991a-companion.py`, laid out as K3panel** (`ft991main.py`). The Radio tab has both VFOs, mode, bandwidth,
+  band, AGC, split, the meters, PTT, the antenna tuner, power, and the radio's preamp, attenuator, noise blanker, DNR
+  and notch. The Audio tab has the sound devices, the bridge and the receive filter. Connect starts the radio and its
+  sound together. It needs PyQt6. Not there yet: the panel's own noise reduction, the Function and Menu tabs, TCI, a
+  local sound card, and the virtual cables for FreeDV. New tests: `tests/test-qt-main.py`, `tests/test-qt-cw.py`.
+- **K3panel's CW window** (`ft991cwwin.py`): a grid of macros in named profiles, F1 to F12, serial numbers with cut
+  numbers, and CW, Edit and Settings tabs. The keying is the same as before, through cwdaemon or `keying-daemon.py`.
+  There is no Arm: the key or paddles that you choose connect by themselves, also when they are plugged in later.
+- **PTT that is switched off and at once on again stays on.** In `ft991a-panel.py` the second "off", sent for safety
+  0.15 s after the first, can still end the new transmission.
 - **The radio, audio and CW code moved out of `ft991a-panel.py`**, unchanged, into `ft991cat.py`, `ft991audio.py` and
   `ft991cw.py`, so that both programs can use it. Keep the three files beside the panel if you run it from source.
 

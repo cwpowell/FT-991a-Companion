@@ -44,6 +44,7 @@ from ft991cat import FN
 from ft991cw import (CWD_MACROS, CWD_PORT, HALIKEY_DAH, HALIKEY_DIT, KEYD_PORT, KEYER_DEVICE_OLD, KEYER_DEVICES,
                      KEYER_MODES, VAIL_MODES_OFFERED, VAIL_NOTES, CwDaemonLink, DeviceMonitor, Keyer, KeyEventSender,
                      MidiPaddles, MidiSupport, Sidetone, VailConfig, cw_morse_events, cwd_clean, sleep_until)
+from ft991widgets import RadioFunctions, WheelGuard
 
 WPM_MIN, WPM_MAX = 5, 60                      # what the keyer and the keying daemon take
 
@@ -108,6 +109,7 @@ def cw_expand(text, mycall, call, rst, serial):
 class CwOperator:
     """Sends text, and keys the radio from a MIDI key or paddles. Its settings are plain attributes, so the paddles'
     threads may read them. What a thread has to tell the operator is left in `pending` for refresh() to collect."""
+    LOOK_CLOSED, LOOK_OPEN = 4.0, 15.0        # seconds between looks for the device: not there, there
 
     def __init__(self, host):
         self.host = host
@@ -137,9 +139,12 @@ class CwOperator:
         self.keyer.set_speed(self.wpm)
         self.source = None                    # the open MIDI device
         self.monitor = None                   # a DeviceMonitor, while one is running
-        self.armed = self.spot = False
+        self.key_on = self.spot = False       # key_on: the key is connected, and the daemon hears from us
+        self.key_state = ""                   # why it is not, for the operator
+        self._try_at = 0.0                    # when to look for the device next
+        self._ports = None                    # what a look at the system found, from its thread
+        self._looking = False
         self.vail_audio = False               # the open device makes the sidetone itself
-        self.keyer_desc = ""
         self.pending = None
         self._opened_with = None
         self._pending_pitch = None
@@ -162,6 +167,10 @@ class CwOperator:
     def _from_thread(self, text):
         self.pending = text
         self.host.log("CW key: " + text)
+
+    def _key_lost(self, message):
+        self._from_thread(message)
+        self._ports = (True, "", [])                          # refresh() closes it, and looks for it again
 
     # ---- where it goes, and whether it may ------------------------------------------------------------------
     def _address(self, port_text, default):
@@ -216,7 +225,7 @@ class CwOperator:
 
     def _play_text(self, text):
         """The daemon far away sends it; sound it here too, with the same timing."""
-        if self.vail_audio and self.armed or not self._start_tone():
+        if self.vail_audio and self.key_on or not self._start_tone():
             return
         self._tone_gen += 1
         gen, events = self._tone_gen, cw_morse_events(text, self.wpm)[0]
@@ -294,38 +303,87 @@ class CwOperator:
         return base + ((self.vail_mode, self.vail_computer_tone) if self.device.startswith("Vail")
                        else (self.mode, self.memory))
 
-    def arm(self):
-        """(True, a description) or (False, why not)."""
+    def connect_key(self):
+        """Open the chosen key or paddles, and start talking to the keying daemon. It is called for the operator, by
+        refresh(), whenever a device is chosen and the radio is connected."""
+        self.disconnect_key()
         target = self.key_target()
         if target is None:
-            return False, "there is no usable address or port for the keying daemon"
-        self.stop_monitor()
+            self.key_state = "there is no usable address or port for the keying daemon"
+            return False
         self.sender.set_target(target, self.keyd_token)
-        self.sender.arm()
+        self.sender.arm()                                  # its pings let the daemon measure the network
         ok, text = self._open_device()
         if not ok:
             self.sender.disarm()
-            return False, text
-        self.armed = True
-        self.host.log(f"CW key: armed, keying daemon at {target[0]}:{target[1]}; {text}")
-        return True, f"Armed: {text}."
+            self.key_state = text
+            return False
+        self.key_on, self.key_state = True, text
+        self._try_at = time.monotonic() + self.LOOK_OPEN
+        self.host.log(f"CW key: {text}; keying daemon at {target[0]}:{target[1]}")
+        return True
 
-    def disarm(self):
+    def disconnect_key(self, why=""):
         self._close_device()
         self.sender.disarm()
-        if self.armed:
-            self.host.log("CW key: disarmed")
-        self.armed = False
+        if self.key_on:
+            self.host.log("CW key: disconnected" + (f" ({why})" if why else ""))
+        self.key_on, self.key_state = False, why
 
-    def reopen_if_changed(self):
-        """A device or an address that was changed while armed is used at once. None if nothing had to be done."""
-        if not self.armed:
-            return None
-        if self._open_settings() == self._opened_with and \
-                (self.sender.target, self.sender.token) == (self.key_target(), self.keyd_token):
-            return None
-        self.disarm()
-        return self.arm()
+    def key_changed(self):
+        """The device or one of its settings was changed: use it now."""
+        self._try_at = 0.0
+        if self.key_on and (self._open_settings() != self._opened_with or
+                            (self.sender.target, self.sender.token) != (self.key_target(), self.keyd_token)):
+            self.disconnect_key("the settings were changed")
+
+    def pick_port(self, ports, prefer=False):
+        """Settle on the device's own port if the one that was kept is not there (prefer: or is of another kind)."""
+        words = ("vail", "qt py") if self.device.startswith("Vail") else ("halikey",)
+
+        def mine(name):
+            return any(word in name.lower() for word in words)
+        likely = [p for p in ports if mine(p)]
+        if likely and (self.midi_port not in ports or prefer and not mine(self.midi_port)):
+            self.midi_port = likely[0]
+        elif ports and not self.midi_port:
+            self.midi_port = ports[0]
+
+    def _look(self):
+        """Is the device there? A new process is asked each time, because one that is already running may not see
+        what was plugged in later. This is on a thread of its own."""
+        ok, message, ports, _out = MidiSupport.check(force=True)
+        self._ports = (ok, message, ports)
+        self._looking = False
+
+    def _watch_key(self, now):
+        """Keep the key connected while there is a radio to key: open it when it is there, notice when it is not."""
+        if self.device == "None" or not self.host.radio.connected or self.monitor is not None:
+            if self.key_on and self.monitor is None:
+                self.disconnect_key("" if self.device == "None" else "the radio is not connected")
+            elif not self.key_on and self.monitor is None:
+                self.key_state = "" if self.device == "None" else "waiting for the radio"
+            self._ports, self._try_at = None, 0.0
+            return
+        found, self._ports = self._ports, None
+        if found is not None:
+            ok, message, ports = found
+            self.pick_port(ports)
+            there = self.midi_port in ports
+            self._try_at = now + (self.LOOK_OPEN if there else self.LOOK_CLOSED)
+            if not ok:                                     # no MIDI at all: do not keep asking
+                self.key_state, self._try_at = message.rstrip("."), float("inf")
+            elif not there:
+                gone = f"{self.midi_port or 'the device'} is not plugged in"
+                if self.key_on:
+                    self.disconnect_key(gone)
+                self.key_state = gone
+            elif not self.key_on:
+                self.connect_key()
+        elif now >= self._try_at and not self._looking and not (
+                self.key_on and time.perf_counter() - self.sender.last_edge < 10.0):       # not in the middle of keying
+            self._looking = True
+            threading.Thread(target=self._look, daemon=True).start()
 
     def _open_device(self):
         self._close_device()
@@ -344,7 +402,7 @@ class CwOperator:
             dits, dahs = dahs, dits
         port = self.midi_port.strip()
         try:
-            self.source = MidiPaddles(k, dits, dahs, on_lost=self._from_thread, device_timing=not vail)
+            self.source = MidiPaddles(k, dits, dahs, on_lost=self._key_lost, device_timing=not vail)
             self.source.open(port)
         except Exception as exc:
             self._close_device()
@@ -367,7 +425,7 @@ class CwOperator:
         if not self.vail_audio and not self._start_tone(again=True):
             self.host.log(f"CW key: {self.sidetone.error}")
             desc += f" ({self.sidetone.error})"
-        self._opened_with, self.keyer_desc = self._open_settings(), desc
+        self._opened_with = self._open_settings()
         return True, desc
 
     def _close_device(self):
@@ -389,13 +447,14 @@ class CwOperator:
                 self.sender.edge(False)
             self.sidetone.key(False)
             return True, None
-        why = self.why_not()
-        if why is None and self.key_target() is None:
+        why, target = self.why_not(), self.key_target()
+        if why is None and target is None:
             why = "there is no usable address or port for the keying daemon"
-        if why is None and not self.armed:
-            why = "press Arm first (the daemon needs a moment to measure the network)"
         if why:
             return False, why
+        if not self.key_on:                                    # no key chosen: the daemon has not heard from us yet
+            self.sender.set_target(target, self.keyd_token)
+            self.sender.arm()
         self.sender.edge(True)
         if self._start_tone():
             self.sidetone.key(True)
@@ -407,7 +466,7 @@ class CwOperator:
         self.spot = False
         self.sidetone.set_spot(False)
         if not on:
-            if not self.armed:
+            if not self.key_on:
                 self.sidetone.stop()
             return True, "SPOT off."
         if not self._start_tone(again=True):
@@ -448,10 +507,9 @@ class CwOperator:
         return True, "Zero in: the radio is tuning itself to the signal it hears."
 
     def start_monitor(self):
-        if self.armed:
-            return False, "disarm first: the monitor and the keyer cannot both read the device"
         if self.device == "None":
             return False, "choose a device first"
+        self.disconnect_key("the Monitor is reading it")          # they cannot both read it
         m = DeviceMonitor(self._from_thread)
         try:
             m.start_midi(self.midi_port.strip())
@@ -465,6 +523,7 @@ class CwOperator:
         if self.monitor is not None:
             self.monitor.stop()
             self.monitor = None
+            self._try_at = 0.0                                    # the keyer has it back
 
     # ---- called often -------------------------------------------------------------------------------------------
     def refresh(self):
@@ -475,6 +534,7 @@ class CwOperator:
         if (self.sender.down or self.link.waiting) and not radio.connected:
             self.stop()                                       # never leave it sending unseen
             return "Stopped: the connection to the radio was lost."
+        self._watch_key(now)
         text, self.pending = self.pending, None
         if self._pending_pitch:
             hz, self._pending_pitch = self._pending_pitch, None
@@ -493,20 +553,19 @@ class CwOperator:
         return text
 
     def shutdown(self):
-        if self.link.waiting or self.armed or self.sender.down:
+        if self.link.waiting or self.key_on or self.sender.down:
             self.stop()
         self.stop_monitor()
         self.spot = False
-        self.disarm()
+        self.disconnect_key()
         self.sidetone.stop()
         self.keyer.close()
         self.sender.close()
 
 
 class CwWindow(QWidget):
-    """K3panel's CW window for the FT-991A. Closing it hides it: a key that is armed stays watched."""
-    RADIO_ITEMS = ("apf", "bki", "bkd", "moc")       # the radio's own functions shown here (see FN in ft991cat.py)
-    READ_EVERY, ANSWER_WITHIN = 3.0, 8.0
+    """K3panel's CW window for the FT-991A. Closing it hides it: a key that is connected stays connected."""
+    DEVICE_NOTES = {"None": "No key: macros and the keyboard only."}
 
     def __init__(self, host):
         super().__init__()
@@ -521,8 +580,7 @@ class CwWindow(QWidget):
         self.serial = max(1, min(9999, int(self.cfg.get("cw_serial", 1))))
         self._load_profiles()
         self.buttons, self.edit_fields, self.fkey_combos = [], [], []
-        self._asked, self._read_at = {}, 0.0
-        self._written = {}                           # function -> (value, when): wait for the radio to say it back
+        self._key_shown = None
         outer = QVBoxLayout(self)
         outer.setContentsMargins(4, 4, 4, 4)
         outer.setSpacing(3)
@@ -537,6 +595,8 @@ class CwWindow(QWidget):
             sc.setAutoRepeat(False)                                    # a key held down must not send it again
             sc.activated.connect(lambda n=name: self._fire_fkey(n))
         self._show_device()
+        self.radio_functions = RadioFunctions(
+            host, dict(apf=self.apf_btn, bki=self.bk, bkd=self.bk_delay, moc=self.ml), self._say, dict(moc=self.ml_lbl))
         self.resize(self.sizeHint().width(), 640)
         geom = self.cfg.get("cw_geom")
         if geom:
@@ -615,15 +675,11 @@ class CwWindow(QWidget):
         self.wpm.activated.connect(lambda _=0: self._set_wpm())
         self.wpm.lineEdit().editingFinished.connect(self._set_wpm)
         top.addWidget(self.wpm)
-        self.apf_btn = self._button("APF", lambda on: self._write("apf", "0001" if on else "0000"), check=True,
-                                    tip="The radio's audio peak filter (CW only)")
+        self.apf_btn = self._button("APF", lambda _on: None, check=True, tip="The radio's audio peak filter (CW only)")
         top.addWidget(self.apf_btn)
         top.addStretch(1)
-        self.arm_btn = self._button("Arm", self._on_arm, check=True,
-                                    tip="Let the key or paddles chosen on the Settings tab key the radio.\n"
-                                        "Macros and typed text do not need it.")
-        self.arm_btn.setStyleSheet("QPushButton:checked { background-color: gold; color: black; font-weight: bold; }")
-        top.addWidget(self.arm_btn)
+        self.key_lamp = QLabel()
+        top.addWidget(self.key_lamp)
         stop = self._button("Stop", self._on_stop, tip="Stop sending, and let the key go, at once")
         stop.setStyleSheet("background-color: #e53935; color: white;")
         top.addWidget(stop)
@@ -821,14 +877,6 @@ class CwWindow(QWidget):
         if not self._say(*self.op.set_spot(on)):
             self.spot_btn.setChecked(False)
 
-    def _on_arm(self, on):
-        if on:
-            self.arm_btn.setChecked(self._say(*self.op.arm()))
-        else:
-            self.op.disarm()
-            self._say(True, "Not armed.")
-        self._show_monitor()
-
     # ---- the profile row ---------------------------------------------------------------------------------------
     def _fill_profile_combo(self):
         self.profile_combo.blockSignals(True)
@@ -951,21 +999,13 @@ class CwWindow(QWidget):
         box = QGroupBox("Radio")
         g = QGridLayout(box)
         self.ml, self.ml_lbl = QSlider(Qt.Orientation.Horizontal), QLabel("—")
-        self.ml.setRange(0, 100)
         self.ml.setToolTip("The level of the sidetone that the radio makes (MONI)")
-        self.ml.valueChanged.connect(lambda v: self.ml_lbl.setText(str(v)))
-        self.ml.sliderReleased.connect(lambda: self._write("moc", f"{self.ml.value():03d}"))
         self.ml_lbl.setMinimumWidth(28)
         self.bk = QCheckBox("Break-in")
         self.bk.setToolTip("The radio transmits while it is keyed. Off: keying makes only a sidetone.")
-        self.bk.clicked.connect(lambda on: self._write("bki", "1" if on else "0"))
         self.bk_delay = QSpinBox()
-        self.bk_delay.setRange(30, 3000)
-        self.bk_delay.setSingleStep(10)
         self.bk_delay.setSuffix(" ms")
-        self.bk_delay.setKeyboardTracking(False)
         self.bk_delay.setToolTip("How long the radio keeps transmitting after the last element")
-        self.bk_delay.valueChanged.connect(lambda v: self._write("bkd", f"{round(v / 10) * 10:04d}"))
         g.addWidget(QLabel("Radio sidetone"), 0, 0)
         g.addWidget(self.ml, 0, 1)
         g.addWidget(self.ml_lbl, 0, 2)
@@ -1023,7 +1063,7 @@ class CwWindow(QWidget):
         self.dev.addItems(KEYER_DEVICES)
         self.dev.setCurrentText(op.device)
         self.dev.activated.connect(self._on_device)
-        add(0, "Device", self.dev, self._button("↻", lambda: self.refresh_ports(True), 34, "Look for MIDI ports again"))
+        add(0, "Device", self.dev, self._button("↻", self._on_rescan, 34, "Look for the device now, and connect it"))
         self.port = QComboBox()
         self.port.activated.connect(self._on_keyer)
         add(1, "MIDI port", self.port)
@@ -1071,7 +1111,7 @@ class CwWindow(QWidget):
         row = QHBoxLayout()
         self.test_btn = QPushButton("Test key (hold)")
         self.test_btn.setFocusPolicy(Qt.FocusPolicy.NoFocus)
-        self.test_btn.setToolTip("Keys the radio while you hold it. Press Arm first.")
+        self.test_btn.setToolTip("Keys the radio while you hold it.")
         self.test_btn.pressed.connect(self._on_test_down)
         self.test_btn.released.connect(lambda: self.op.test_key(False))
         self.mon_btn = self._button("Monitor", self._on_monitor,
@@ -1093,18 +1133,8 @@ class CwWindow(QWidget):
             x.setAutoFillBackground(False)                         # the tab's own background, as on the other tabs
         scroll.setMinimumWidth(w.minimumSizeHint().width() + 20)
         # The wheel scrolls this page. Over a control it would change a setting that keys the radio.
-        self._wheel_guard = [*w.findChildren(QSlider), *w.findChildren(QSpinBox), *w.findChildren(QDoubleSpinBox),
-                             *w.findChildren(QComboBox)]
-        for x in self._wheel_guard:
-            x.setFocusPolicy(Qt.FocusPolicy.StrongFocus)
-            x.installEventFilter(self)
+        self.guard = WheelGuard(w)
         return scroll
-
-    def eventFilter(self, obj, ev):
-        if ev.type() == ev.Type.Wheel and obj in self._wheel_guard:
-            ev.ignore()                                            # left for the page, which scrolls
-            return True
-        return super().eventFilter(obj, ev)
 
     def _on_grid(self):
         p = self.cur
@@ -1127,6 +1157,34 @@ class CwWindow(QWidget):
         self.refresh_ports(prefer=True)
         self._on_keyer()
 
+    def _on_rescan(self):
+        self.op.disconnect_key("looking again")
+        self.refresh_ports(force=True)
+        self._on_keyer()
+
+    def _show_key(self):
+        """The lamp on the CW tab, and the line under the device: is the key there?"""
+        op = self.op
+        if op.device == "None":
+            now = ("", "", self.DEVICE_NOTES["None"])
+        elif op.monitor is not None:
+            now = ("Key", "gray", None)
+        elif op.key_on:
+            now = ("● Key", "#2e7d32", f"Connected: {op.key_state}.")
+        else:
+            now = ("○ Key", "#c62828", f"Not connected: {op.key_state or 'looking for it'}.")
+        if now != self._key_shown:
+            self._key_shown = now
+            self.key_lamp.setText(now[0])
+            self.key_lamp.setStyleSheet(f"color: {now[1] or 'gray'}; font-weight: bold;")
+            self.key_lamp.setToolTip(now[2] or "")
+            if now[2]:
+                self.dev_note.setText(now[2])
+            if op.key_on and self.port.currentText() != op.midi_port:      # it was found under another name
+                if self.port.findText(op.midi_port) < 0:
+                    self.port.addItem(op.midi_port)
+                self.port.setCurrentText(op.midi_port)
+
     def _show_device(self):
         op, vail = self.op, self.op.device.startswith("Vail")
         self.mode.clear()
@@ -1138,11 +1196,6 @@ class CwWindow(QWidget):
         for x in (self.weight, self.memory):
             x.setEnabled(paddles)
         self.comp_tone.setEnabled(vail)
-        self.dev_note.setText({
-            "None": "No key: macros and the keyboard only.",
-            "HaliKey paddles": "The computer makes the dits and dahs. Press Arm on the CW tab to use the paddles.",
-            "HaliKey straight key": "The key is sent just as you make it. Press Arm on the CW tab to use it.",
-        }.get(op.device, "The adapter runs its own keyer, in the mode chosen here. Press Arm on the CW tab to use it."))
         if self.port.count() == 0:                                 # nothing asks the system about MIDI at start-up
             self.port.addItem(op.midi_port or "(press ↻ to look)")
         self._show_monitor()
@@ -1153,22 +1206,14 @@ class CwWindow(QWidget):
     def refresh_ports(self, force=False, prefer=False):
         op = self.op
         ports = MidiPaddles.ports(force=force) if op.device != "None" else []
-        words = ("vail", "qt py") if op.device.startswith("Vail") else ("halikey",)
-
-        def mine(name):
-            return any(word in name.lower() for word in words)
-        likely = [p for p in ports if mine(p)]
-        if likely and (op.midi_port not in ports or prefer and not mine(op.midi_port)):
-            op.midi_port = likely[0]
-        elif ports and not op.midi_port:
-            op.midi_port = ports[0]
+        op.pick_port(ports, prefer)
         self.port.clear()
         names = ports + ([op.midi_port] if op.midi_port and op.midi_port not in ports else [])
         self.port.addItems(names or ["(no MIDI ports)"])
         if op.midi_port:
             self.port.setCurrentText(op.midi_port)
         if op.device != "None" and MidiSupport.result is not None and not MidiSupport.result[0]:
-            self._say(False, MidiSupport.result[1].rstrip("."))
+            self.op.key_state = MidiSupport.result[1].rstrip(".")
 
     def _on_keyer(self, *_):
         op, port = self.op, self.port.currentText()
@@ -1183,9 +1228,7 @@ class CwWindow(QWidget):
         self._reopened()
 
     def _reopened(self):
-        result = self.op.reopen_if_changed()
-        if result is not None:
-            self.arm_btn.setChecked(self._say(*result))
+        self.op.key_changed()
         self._show_monitor()
         self.save()
 
@@ -1205,76 +1248,24 @@ class CwWindow(QWidget):
             self.dev_note.setText(text if ok else f"Not started: {text}.")
         self._show_monitor()
 
-    # ---- the radio's own functions ------------------------------------------------------------------------------
-    def _write(self, ident, value):
-        radio, item = self.host.radio, FN[ident]
-        why = None
-        if radio.units != "raw" or not radio.connected:
-            why = "it needs the Raw CAT connection to the radio"
-        elif item["rx"]:
-            why = self.host.busy_reason()
-        if why:
-            self._say(False, why)
-            self._asked.clear()
-            return self._show_radio(force=True)
-        self._written[ident] = (value, time.monotonic())
-        radio.write_function(f"{item['prefix']}{value};", item["read"])
-        self.host.log(f"Radio: {item['label']} set")
-        return None
-
-    def _show_radio(self, force=False):
-        """Read the radio's functions that are on this window, and show them. What it does not answer is greyed out."""
-        radio, now = self.host.radio, time.monotonic()
-        talking = radio.units == "raw" and radio.connected
-        if talking and now - self._read_at > self.READ_EVERY:
-            self._read_at = now
-            radio.read_functions([FN[i]["read"] for i in self.RADIO_ITEMS])
-        vals, times = radio.fn_snapshot()
-        widgets = dict(apf=self.apf_btn, bki=self.bk, bkd=self.bk_delay, moc=self.ml)
-        for ident in self.RADIO_ITEMS:
-            w, prefix = widgets[ident], FN[ident]["prefix"]
-            when, raw = times.get(prefix, 0.0), vals.get(prefix)
-            known = talking and raw is not None and now - when < self.ANSWER_WITHIN
-            w.setEnabled(known)
-            if not known:
-                continue
-            if ident in self._written:
-                value, at = self._written[ident]
-                if when <= at and now - at < 4.0:
-                    continue                                       # it has not answered yet
-                del self._written[ident]
-                if raw != value:
-                    self._say(False, f"the radio did not take {FN[ident]['label']}")
-            if raw == self._asked.get(ident) and not force or w is self.ml and self.ml.isSliderDown() \
-                    or w is self.bk_delay and w.hasFocus():
-                continue
-            self._asked[ident] = raw
-            w.blockSignals(True)
-            if w in (self.apf_btn, self.bk):
-                w.setChecked(int(raw) != 0)
-            else:
-                w.setValue(int(raw))
-            w.blockSignals(False)
-            if w is self.ml:
-                self.ml_lbl.setText(str(int(raw)))
-
     # ---- the clock of the window ----------------------------------------------------------------------------------
     def _refresh(self):
         text = self.op.refresh()
         if text:
             self._say(True, text)
-            if self.op.monitor is not None or self.op.armed:
+            if self.op.monitor is not None:
                 self.dev_note.setText(text)
+        self._show_key()
         if self.pitch.value() != self.op.pitch and not self.pitch.hasFocus():
             self.pitch.blockSignals(True)
             self.pitch.setValue(self.op.pitch)
             self.pitch.blockSignals(False)
         if self.isVisible():
             self.utc.setText(time.strftime("%H:%M:%S UTC", time.gmtime()))
-            self._show_radio()
+            self.radio_functions.refresh()
 
     def showEvent(self, ev):
-        self._read_at = 0.0
+        self.radio_functions.read_at = 0.0
         super().showEvent(ev)
 
     def closeEvent(self, ev):

@@ -1,0 +1,982 @@
+# FT-991A Companion
+# Copyright (C) 2026  Charles W. Powell, NK8O
+#
+# This program is free software: you can redistribute it and/or modify
+# it under the terms of the GNU General Public License as published by
+# the Free Software Foundation, either version 3 of the License, or
+# (at your option) any later version.
+#
+# This program is distributed in the hope that it will be useful,
+# but WITHOUT ANY WARRANTY; without even the implied warranty of
+# MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the
+# GNU General Public License for more details.
+#
+# You should have received a copy of the GNU General Public License
+# along with this program.  If not, see <https://www.gnu.org/licenses/>.
+#
+# SPDX-License-Identifier: GPL-3.0-or-later
+
+"""The main window (Qt 6), laid out as K3panel's: the Radio, Audio and Server tabs, with Connect and a line that says
+what is going on below them. It is also the CW window's host (see ft991cwwin.py)."""
+import json
+import os
+import queue
+import time
+from pathlib import Path
+
+from PyQt6.QtCore import Qt, QTimer
+from PyQt6.QtGui import QKeySequence, QShortcut
+from PyQt6.QtWidgets import (QApplication, QCheckBox, QComboBox, QGridLayout, QGroupBox, QHBoxLayout, QLabel, QLineEdit,
+                             QPlainTextEdit, QPushButton, QSlider, QSpinBox, QTabWidget, QVBoxLayout, QWidget)
+
+from ft991audio import AUDIO_OK, FILTER_GROUPS, FILTER_MIN_WIDTH, HAVE_NUMPY, HAVE_OPUS, LATENCY_CHOICES
+from ft991cat import (BACKENDS, BAND_BY_NAME, BANDS, LABEL_OF, MODES, CatRadio, Radio, band_of, bw_family, bw_hz,
+                      bw_plan, bw_steps, parse_frequency)
+from ft991cwwin import CwWindow
+from ft991link import AudioLink, audio_whole, filter_group, play_test_tone
+from ft991widgets import FrequencyDisplay, MeterBar, RadioFunctions, WheelGuard
+
+SETTINGS_FILE = Path.home() / ".ft991a-companion.json"
+OLD_SETTINGS = (Path.home() / ".ft991a-panel.json", Path.home() / ".ft991a_panel.json")
+STALE_AFTER = 3.0                 # seconds without a reply before what is shown is greyed out
+PTT_LIMIT = 120.0                 # seconds: PTT lets go by itself
+TUNE_LIMIT = 25.0                 # seconds before a tuning cycle that is stuck is stopped
+ALC_SCALE = 2.0                   # the radio's own ALC meter is at mid-scale when CAT says a quarter
+S9_RAW = 128                      # the S meter's reading at S9, unless it was calibrated
+
+
+def load_settings():
+    """This program's settings, or ft991a-panel.py's the first time."""
+    for path in (SETTINGS_FILE,) + OLD_SETTINGS:
+        try:
+            data = json.loads(path.read_text(encoding="utf-8"))
+            if isinstance(data, dict):
+                return data
+        except (OSError, ValueError):
+            continue
+    return {}
+
+
+def write_settings(data):
+    """Written beside the file and moved over it, so that a crash cannot leave half a file."""
+    part = SETTINGS_FILE.with_name(SETTINGS_FILE.name + ".part")
+    part.write_text(json.dumps(data, indent=1), encoding="utf-8")
+    os.replace(part, SETTINGS_FILE)
+
+
+def corrected(points, x, at_zero):
+    """A meter reading by the correction points [(reading, true value), ...], or None if there are none."""
+    pts = sorted({round(float(r), 3): float(v) for r, v in points if float(r) > 0}.items())
+    if not pts:
+        return None
+    pts = [(0.0, float(at_zero))] + pts
+    x = max(0.0, x)
+    (x0, y0), (x1, y1) = next((p for p in zip(pts, pts[1:]) if x <= p[1][0]), (pts[-2], pts[-1]))
+    return y0 + (y1 - y0) * (x - x0) / (x1 - x0)
+
+
+def dotted(hz):
+    return "—" if hz is None else f"{hz:,}".replace(",", ".")
+
+
+class MainWindow(QWidget):
+    def __init__(self, title, args):
+        super().__init__()
+        self.cfg = load_settings()
+        self.logq = queue.Queue()
+        self.radio = Radio(self.log)
+        self.audio = AudioLink(self.cfg, self.log)
+        self.address = ""                                  # a plain copy of the field: other threads read it
+        self.busy = None                                   # why nothing else may key or tune now: other threads read it
+        self.closing = False
+        self.hold = {}                                     # control -> until when what the radio says is not shown on it
+        self.to_send = {}                                  # VFO -> a frequency on its way
+        self.band_mem = self._read_bands()
+        self.ptt_until = self.tune_until = 0.0             # 0: not transmitting, not tuning
+        self.meter_peak = {}
+        self.live_until = 0.0                              # keying CW: show the transmit meters until then
+        self.audio_wanted = False
+        self.next_report = 0.0
+        self.filter_shown = None
+        self.setWindowTitle(title)
+        lay = QVBoxLayout(self)
+        lay.setContentsMargins(6, 4, 6, 4)
+        lay.setSpacing(4)
+        self.tabs = QTabWidget()
+        self.tabs.addTab(self._radio_tab(), "Radio")
+        self.tabs.addTab(self._audio_tab(), "Audio")
+        self.tabs.addTab(self._server_tab(args), "Server")
+        lay.addWidget(self.tabs)
+        row = QHBoxLayout()
+        self.lamp = QLabel()
+        self.lamp.setFixedSize(14, 14)
+        self.state = QLabel()
+        self.connect_btn = QPushButton("Connect")
+        self.connect_btn.setMinimumWidth(100)
+        self.connect_btn.clicked.connect(self.toggle_connect)
+        for w in (self.lamp, self.state):
+            row.addWidget(w)
+        row.addStretch(1)
+        row.addWidget(self.connect_btn)
+        lay.addLayout(row)
+        self.status = QLabel("Not connected.")
+        self.status.setStyleSheet("color: gray;")
+        self.status.setWordWrap(True)
+        lay.addWidget(self.status)
+        self.guards = [WheelGuard(self.tabs.widget(i)) for i in range(self.tabs.count())]
+        for b in self.findChildren(QPushButton):
+            b.setFocusPolicy(Qt.FocusPolicy.NoFocus)       # the space bar is for PTT: it must not press a button
+        space = QShortcut(QKeySequence(Qt.Key.Key_Space), self)
+        space.setAutoRepeat(False)
+        space.activated.connect(self._space)
+        self.address = self.host_edit.text().strip()
+        self.cw = CwWindow(self)
+        self._fill_devices()
+        self.timer = QTimer(self)
+        self.timer.timeout.connect(self.refresh)
+        self.timer.start(100)
+        if self.cfg.get("cw_open"):
+            self.cw.show()
+        if args.host or self.address and self.auto.isChecked():
+            QTimer.singleShot(200, self.toggle_connect)
+
+    # ---- what the CW window asks of its host --------------------------------------------------------------------
+    def log(self, text):
+        self.logq.put(text)
+
+    def save_cfg(self):
+        try:
+            write_settings(self.cfg)
+        except OSError as exc:
+            self.log(f"The settings could not be saved: {exc}")
+
+    def default_host(self):
+        return self.address
+
+    def busy_reason(self):
+        return self.busy
+
+    def tell(self, ok, text):
+        """What came of something. It is never a dialog."""
+        self.log(text if ok else f"Not done: {text}")
+        return ok
+
+    # ---- the Radio tab ----------------------------------------------------------------------------------------------
+    @staticmethod
+    def _button(text, slot=None, tip="", check=False, width=None):
+        b = QPushButton(text)
+        b.setCheckable(check)
+        b.setToolTip(tip)
+        if slot:
+            b.clicked.connect(slot)
+        if width:
+            b.setFixedWidth(width)
+        return b
+
+    @staticmethod
+    def _slider(lo, hi, value, slot, tip=""):
+        s = QSlider(Qt.Orientation.Horizontal)
+        s.setRange(lo, hi)
+        s.setValue(value)
+        s.setToolTip(tip)
+        s.valueChanged.connect(slot)
+        return s
+
+    def _radio_tab(self):
+        w = QWidget()
+        lay = QVBoxLayout(w)
+        lay.setContentsMargins(2, 1, 2, 1)
+        lay.setSpacing(2)
+
+        box = QGroupBox("VFO")
+        g = QGridLayout(box)
+        self.vfo, self.vfo_name, self.entry = {}, {}, {}
+        for col, v in enumerate("AB"):
+            name = QLabel(f"VFO {v}")
+            name.setAlignment(Qt.AlignmentFlag.AlignCenter)
+            show = FrequencyDisplay()
+            show.tuned.connect(lambda hz, k=v: self.tune(k, hz))
+            entry = QLineEdit()
+            entry.setPlaceholderText(f"{v} MHz → Enter")
+            entry.returnPressed.connect(lambda k=v: self._typed(k))
+            for r, x in enumerate((name, show, entry)):
+                g.addWidget(x, r, col)
+            self.vfo[v], self.vfo_name[v], self.entry[v] = show, name, entry
+        row = QHBoxLayout()
+        row.addWidget(self._button("A ▶ B", lambda: self._vfo_command("AB;"), "Copy VFO A to VFO B"))
+        row.addWidget(self._button("A ◀▶ B", lambda: self._vfo_command("SV;"), "Swap the VFOs"))
+        row.addWidget(self._button("B ▶ A", lambda: self._vfo_command("BA;"), "Copy VFO B to VFO A"))
+        g.addLayout(row, 3, 0, 1, 2)
+        lay.addWidget(box)
+
+        box = QGroupBox("Mode / Band / Filter")
+        g = QGridLayout(box)
+        self.mode, self.bw, self.band, self.agc = QComboBox(), QComboBox(), QComboBox(), QComboBox()
+        for label, ham in MODES:
+            self.mode.addItem(label, ham)
+        self.band.addItems([b[0] for b in BANDS])
+        self.agc.addItems(list(CatRadio.AGC_SET))
+        self.mode.activated.connect(lambda _=0: self._on_mode())
+        self.bw.activated.connect(lambda _=0: self._on_bw())
+        self.band.activated.connect(lambda _=0: self._on_band())
+        self.agc.activated.connect(lambda _=0: self._on_agc())
+        right = Qt.AlignmentFlag.AlignRight | Qt.AlignmentFlag.AlignVCenter
+        for col, (label, x) in enumerate((("Mode", self.mode), ("BW", self.bw), ("Band", self.band))):
+            g.addWidget(QLabel(label), 0, 2 * col, right)
+            g.addWidget(x, 0, 2 * col + 1)
+            g.setColumnStretch(2 * col + 1, 1)
+        g.addWidget(QLabel("AGC"), 1, 0, right)
+        g.addWidget(self.agc, 1, 1)
+        row = QHBoxLayout()
+        self.split = self._button("Split", self._on_split, "Receive on VFO A, transmit on VFO B", check=True)
+        self.cw_btn = self._button("CW", self.toggle_cw, "Open or close the CW window")
+        row.addWidget(self.split)
+        row.addWidget(self.cw_btn)
+        g.addLayout(row, 1, 2, 1, 4)
+        lay.addWidget(box)
+
+        box = QGroupBox("Meters / Gain")
+        g = QGridLayout(box)
+        g.setVerticalSpacing(3)
+        self.meters = {}
+        for i, (key, name) in enumerate((("s", "S"), ("po", "PWR"), ("alc", "ALC"), ("swr", "SWR"),
+                                         ("rx", "Audio in"), ("mic", "Mic"))):
+            self.meters[key] = MeterBar(name)
+            g.addWidget(self.meters[key], i // 2, 2 * (i % 2), 1, 2)
+        self.vol_lbl, self.mic_lbl, self.rf_lbl = QLabel(), QLabel(), QLabel()
+        self.vol = self._slider(0, 200, self.audio.volume, self._on_volume,
+                                "How loud the radio is here. The radio's own volume is not changed. 100% is as received.")
+        self.mic = self._slider(0, 200, self.audio.mic_level, self._on_mic_level,
+                                "How strongly this computer's microphone is sent")
+        self.rf = QSlider(Qt.Orientation.Horizontal)
+        self.rf.setToolTip("The radio's RF gain")
+        for r, (label, x, value) in enumerate((("Vol", self.vol, self.vol_lbl), ("Mic", self.mic, self.mic_lbl),
+                                               ("RF", self.rf, self.rf_lbl)), 3):
+            sub = QHBoxLayout()
+            name = QLabel(label)
+            name.setFixedWidth(28)
+            value.setFixedWidth(42)
+            for y in (name, x, value):
+                sub.addWidget(y)
+            g.addLayout(sub, r, 0, 1, 4)
+        self.preamp, self.att = QComboBox(), self._button("Atten", tip="The radio's attenuator")
+        self.preamp.setToolTip("The radio's receive preamplifier")
+        self.ptt = self._button("PTT", self._on_ptt, "Click to transmit, and again to stop. The space bar does the same.",
+                                check=True)
+        self.ptt.setMinimumWidth(110)
+        self.ptt.setStyleSheet("QPushButton { font-weight: bold; } "
+                               "QPushButton:checked { background-color: #e53935; color: white; }")
+        row = QHBoxLayout()
+        row.addWidget(self.preamp)
+        row.addWidget(self.att)
+        row.addStretch(1)
+        row.addWidget(self.ptt)
+        g.addLayout(row, 6, 0, 1, 4)
+        lay.addWidget(box)
+
+        box = QGroupBox("Noise (in the radio)")
+        row = QHBoxLayout(box)
+        self.nb, self.dnr = self._button("NB", tip="Noise blanker"), self._button("DNR", tip="Noise reduction")
+        self.notch = self._button("Auto notch", tip="Takes out steady tones. It takes out a CW signal too.")
+        self.dnr_level, self.dnr_lbl = QSlider(Qt.Orientation.Horizontal), QLabel()
+        self.dnr_level.setToolTip("How strongly DNR works")
+        self.dnr_lbl.setFixedWidth(22)
+        for x in (self.nb, self.dnr, self.dnr_level, self.dnr_lbl, self.notch):
+            row.addWidget(x, 1 if x is self.dnr_level else 0)
+        lay.addWidget(box)
+
+        box = QGroupBox("Transmit")
+        g = QGridLayout(box)
+        self.tune_btn = self._button("ATU Tune", self._on_tune, "Tune the antenna tuner. The radio transmits a carrier.")
+        self.atu = self._button("ATU", self._on_atu, "The antenna tuner: in line, or bypassed", check=True)
+        self.atu.setStyleSheet("QPushButton:checked { background-color: #66bb6a; color: black; }")
+        self.power_lbl = QLabel("PWR —")
+        self.power_lbl.setFixedWidth(76)
+        self.power = QSlider(Qt.Orientation.Horizontal)
+        self.power.setRange(5, 100)
+        self.power.setToolTip("The radio's power")
+        self.power.valueChanged.connect(lambda v: self.power_lbl.setText(f"PWR {v} W"))
+        self.power.sliderReleased.connect(lambda: self._on_power(self.power.value()))
+        self.power.actionTriggered.connect(
+            lambda _a: None if self.power.isSliderDown() else self._on_power(self.power.sliderPosition()))
+        g.addWidget(self.atu, 0, 0)
+        g.addWidget(self.tune_btn, 0, 1)
+        row = QHBoxLayout()
+        row.addWidget(self.power_lbl)
+        row.addWidget(self.power)
+        g.addLayout(row, 1, 0, 1, 2)
+        lay.addWidget(box)
+        lay.addStretch(1)
+        self.functions = RadioFunctions(
+            self, dict(rfg=self.rf, ipo=self.preamp, att=self.att, nb=self.nb, dnr=self.dnr, dnl=self.dnr_level,
+                       anf=self.notch), self.tell, dict(rfg=self.rf_lbl, dnl=self.dnr_lbl))
+        self._on_volume(self.audio.volume)
+        self._on_mic_level(self.audio.mic_level)
+        return w
+
+    def _may(self, tuning=False):
+        """May the radio be changed now? It says why not."""
+        s = self.radio.snapshot()
+        if not self.radio.connected:
+            return self.tell(False, "not connected to the radio")
+        if s["ptt"] or self.ptt_until:
+            return self.tell(False, "the radio is transmitting")
+        if not tuning and (self.tune_until or s["tuning"]):
+            return self.tell(False, "the antenna tuner is tuning")
+        return True
+
+    def _held(self, name, seconds=1.5):
+        self.hold[name] = time.monotonic() + seconds
+
+    def _free(self, name):
+        return time.monotonic() >= self.hold.get(name, 0.0)
+
+    def tune(self, v, hz):
+        """Tune a VFO. A burst of steps is sent as one command."""
+        if v == "B" and not self.radio.can_vfo:
+            self.tell(False, "VFO B needs the Raw CAT connection")
+        elif self._may():
+            if not self.to_send:
+                QTimer.singleShot(70, self._send_tuning)
+            self.to_send[v] = hz
+            self._held("vfo" + v)
+            return True
+        self.vfo[v].set_hz(self.radio.snapshot()["freq" if v == "A" else "freq_b"] or 0)
+        return False
+
+    def _send_tuning(self):
+        waiting, self.to_send = self.to_send, {}
+        for v, hz in waiting.items():
+            if v == "A":
+                self._go(hz)
+            else:
+                self.radio.set_freq(v, hz)
+
+    def _go(self, hz):
+        """VFO A to hz. On another band the radio's band key comes first, or it keeps the old band's settings."""
+        if self.radio.units == "raw":
+            self.radio.go_to(hz)
+        else:
+            self.radio.set_freq("A", hz)
+
+    def _typed(self, v):
+        try:
+            hz = parse_frequency(self.entry[v].text())
+        except ValueError as exc:
+            return self.tell(False, str(exc))
+        if self.tune(v, hz):
+            self.vfo[v].set_hz(hz)
+            self.entry[v].clear()
+        return True
+
+    def _vfo_command(self, cmd):
+        if self.radio.units != "raw":
+            return self.tell(False, "it needs the Raw CAT connection")
+        if self._may():
+            for c in (cmd, "FA;", "FB;", "IF;"):
+                self.radio.send(c)
+        return True
+
+    def _on_mode(self):
+        if self._may():
+            self._held("mode")
+            self.radio.set_mode(self.mode.currentData())
+        else:
+            self.hold.pop("mode", None)
+
+    def _on_bw(self):
+        s = self.radio.snapshot()
+        family, hz = bw_family(s["mode"], s["data_mode"]), self.bw.currentData()
+        if family and hz and hz in bw_steps(family) and self._may():
+            narrow, idx = bw_plan(family, hz, bool(s["narrow"]))
+            self._held("bw")
+            self.radio.set_bandwidth(narrow, idx, narrow != bool(s["narrow"]))
+
+    def _on_agc(self):
+        if self._may():
+            self._held("agc")
+            self.radio.set_agc(self.radio.AGC_SET[self.agc.currentText()])
+
+    def _read_bands(self):
+        out, saved = {}, self.cfg.get("band_memory")
+        for name, v in (saved.items() if isinstance(saved, dict) else ()):
+            try:
+                if band_of(int(v[0])) == name and v[1] in LABEL_OF:
+                    out[name] = [int(v[0]), v[1]]
+            except (TypeError, ValueError, IndexError, KeyError):
+                pass
+        return out
+
+    def _on_band(self):
+        """Go to where the band was last used, or to its usual place the first time."""
+        name = self.band.currentText()
+        if not self._may():
+            return
+        hz, ham = self.band_mem.get(name) or BAND_BY_NAME[name][3:5]
+        for what in ("band", "vfoA", "mode"):
+            self._held(what, 2.0)
+        self.vfo["A"].set_hz(hz)
+        self.mode.setCurrentIndex(self.mode.findData(ham))
+        self._go(hz)
+        self.radio.set_mode(ham)
+        self.log(f"{name}: {dotted(hz)} {LABEL_OF.get(ham, ham)}")
+
+    def _on_split(self, on):
+        s = self.radio.snapshot()
+        if self._may():
+            if on and self.radio.units == "raw" and s["freq_b"] is None:
+                self.tell(False, "VFO B's frequency is not known yet")
+            else:
+                self._held("split")
+                self.radio.set_split(on)
+
+    def _on_power(self, watts):
+        if self.radio.connected:
+            self._held("power")
+            self.radio.set_power(watts)
+
+    def _on_atu(self, on):
+        if self._may():
+            self._held("atu")
+            self.radio.set_tuner(on)
+
+    def _on_tune(self):
+        if self.tune_until or self.radio.snapshot()["tuning"]:
+            self.radio.tune_stop()
+            self.tune_until = 0.0
+            self.log("Tuning stopped")
+        elif self.busy:
+            self.tell(False, self.busy)
+        elif self.cw.op.link.waiting or self.cw.op.sender.active():
+            self.tell(False, "CW is being sent")
+        elif self._may():
+            self.radio.tune_start()
+            self.tune_until = time.monotonic() + TUNE_LIMIT
+            self.log("Tuning started")
+        self._set_busy()
+
+    # ---- PTT ----------------------------------------------------------------------------------------------------------
+    def _space(self):
+        """The space bar is PTT, except where it types."""
+        w = QApplication.focusWidget()
+        if isinstance(w, QLineEdit):
+            w.insert(" ")
+        elif not isinstance(w, (QSpinBox, QPlainTextEdit)):
+            self.ptt.click()
+
+    def _on_ptt(self, on):
+        if not on:
+            return self.ptt_off()
+        s = self.radio.snapshot()
+        why = ("not connected to the radio" if not self.radio.connected else
+               "the antenna tuner is tuning" if self.tune_until or s["tuning"] else
+               "CW is being sent" if self.cw.op.link.waiting or self.cw.op.sender.active() else None)
+        if why:
+            self.ptt.setChecked(False)
+            return self.tell(False, why)
+        self.ptt_until = time.monotonic() + max(5.0, float(self.cfg.get("ptt_timeout", PTT_LIMIT)))
+        self._set_busy()
+        self.audio.set_mic(True)
+        self.radio.set_ptt(True)
+        self.log("PTT on" + ("" if self.audio.running and self.audio.has_mic else " (no microphone is being sent)"))
+        return True
+
+    def ptt_off(self, why=""):
+        if not self.ptt_until:
+            return
+        self.ptt_until = 0.0
+        self.audio.set_mic(False)
+        radio = self.radio
+        radio.set_ptt(False)
+        # and once more, to be sure, unless PTT is on again by then
+        QTimer.singleShot(150, lambda: None if self.ptt_until else radio.set_ptt(False))
+        self.ptt.setChecked(False)
+        self._set_busy()
+        self.log("PTT off" + why)
+
+    def _set_busy(self):
+        self.busy = ("PTT is on" if self.ptt_until else "the antenna tuner is tuning" if self.tune_until else None)
+
+    # ---- the Audio tab ------------------------------------------------------------------------------------------------
+    @staticmethod
+    def _note(text=""):
+        label = QLabel(text)
+        label.setStyleSheet("color: gray;")
+        label.setWordWrap(True)
+        return label
+
+    def _audio_tab(self):
+        w = QWidget()
+        lay = QVBoxLayout(w)
+        box = QGroupBox("Devices")
+        g = QGridLayout(box)
+        g.setColumnStretch(1, 1)
+        self.out_box, self.in_box = QComboBox(), QComboBox()
+        for x in (self.out_box, self.in_box):
+            x.setMinimumContentsLength(18)
+            x.setSizeAdjustPolicy(QComboBox.SizeAdjustPolicy.AdjustToMinimumContentsLengthWithIcon)
+            x.activated.connect(lambda _=0: self._on_device())
+        g.addWidget(QLabel("Output (speaker)"), 0, 0)
+        g.addWidget(self.out_box, 0, 1)
+        g.addWidget(self._button("Test", self._on_test_tone, "Play a second of tone on the output"), 0, 2)
+        g.addWidget(QLabel("Input (mic)"), 1, 0)
+        g.addWidget(self.in_box, 1, 1)
+        g.addWidget(self._button("Rescan", self._on_rescan, "Look for devices that were plugged in later"), 1, 2)
+        lay.addWidget(box)
+        box = QGroupBox("Bridge (audio-bridge.py on the radio's computer)")
+        g = QGridLayout(box)
+        g.setColumnStretch(1, 1)
+        c = self.cfg
+        self.audio_host = QLineEdit(str(c.get("audio_host") or ""))
+        self.audio_host.setPlaceholderText("the same as the radio")
+        self.audio_port, self.jitter = QSpinBox(), QSpinBox()
+        self.audio_port.setRange(1, 65535)
+        self.audio_port.setValue(audio_whole(c.get("audio_port"), 5800, 1, 65535))
+        self.jitter.setRange(20, 1000)
+        self.jitter.setSingleStep(10)
+        self.jitter.setSuffix(" ms")
+        self.jitter.setValue(audio_whole(c.get("audio_jitter"), 110, 20, 1000))
+        self.jitter.setToolTip("How much audio waits here, to ride out an uneven network. Choppy: more. Too late: less.")
+        self.codec, self.latency = QComboBox(), QComboBox()
+        self.codec.addItems(["pcm", "opus"] if HAVE_OPUS else ["pcm"])
+        self.codec.setCurrentText("opus" if c.get("audio_codec") == "opus" else "pcm")
+        self.codec.setToolTip("It must be the one that the bridge uses")
+        self.latency.addItems(LATENCY_CHOICES)
+        self.latency.setCurrentText(c.get("audio_latency") if c.get("audio_latency") in LATENCY_CHOICES else "High")
+        self.latency.setToolTip("The sound device's own buffer")
+        for x in (self.audio_port, self.jitter):
+            x.setKeyboardTracking(False)
+        self.jitter.valueChanged.connect(lambda ms: (self.audio.set_jitter(ms), self.save_cfg()))
+        self.audio_host.editingFinished.connect(self._on_audio_setting)
+        self.audio_port.valueChanged.connect(self._on_audio_setting)
+        self.codec.activated.connect(self._on_audio_setting)
+        self.latency.activated.connect(self._on_audio_setting)
+        for r, row in enumerate((("Address", self.audio_host, "UDP port", self.audio_port),
+                                 ("Codec", self.codec, "Buffer", self.latency))):
+            g.addWidget(QLabel(row[0]), r, 0)
+            g.addWidget(row[1], r, 1)
+            g.addWidget(QLabel(row[2]), r, 2)
+            g.addWidget(row[3], r, 3)
+        g.addWidget(QLabel("Jitter"), 2, 0)
+        g.addWidget(self.jitter, 2, 1)
+        self.audio_btn = self._button("Start audio", self._on_audio_button)
+        g.addWidget(self.audio_btn, 2, 2, 1, 2)
+        lay.addWidget(box)
+        self.filter_box = QGroupBox("Receive filter")
+        row = QHBoxLayout(self.filter_box)
+        self.f_on, self.f_low, self.f_high = QCheckBox("On"), QSpinBox(), QSpinBox()
+        self.f_on.clicked.connect(self._on_filter)
+        row.addWidget(self.f_on)
+        for label, x in (("from", self.f_low), ("to", self.f_high)):
+            x.setSuffix(" Hz")
+            x.setSingleStep(50)
+            x.setKeyboardTracking(False)
+            x.valueChanged.connect(self._on_filter)
+            row.addWidget(QLabel(label))
+            row.addWidget(x)
+        row.addStretch(1)
+        self.filter_box.setToolTip("Applied to what you hear. Each kind of mode has its own, and it changes with the mode.")
+        lay.addWidget(self.filter_box)
+        self.audio_note = self._note()
+        lay.addWidget(self.audio_note)
+        lay.addStretch(1)
+        return w
+
+    def _fill_devices(self):
+        self.audio.scan()
+        for box, which, listed in ((self.out_box, "speakers", self.audio.outputs), (self.in_box, "mic", self.audio.inputs)):
+            box.clear()
+            box.addItem("System default", None)
+            if which == "mic":
+                box.addItem("None (listen only)", "none")
+            for _i, name, system in listed:
+                box.addItem(name if sum(e[1] == name for e in listed) == 1 else f"{name} ({system})", [name, system])
+            want = self.audio.chosen(which)
+            at = next((i for i in range(box.count()) if box.itemData(i) == want), -1)
+            if at < 0:
+                box.addItem(f"{want[0]} (not plugged in)", want)
+                at = box.count() - 1
+            box.setCurrentIndex(at)
+        self._tone_output()
+
+    def _tone_output(self):
+        """The CW sidetone goes to the same output as the radio."""
+        found, dev = self.audio.index("speakers")
+        tone = self.cw.op.sidetone
+        dev = dev if found else None
+        if tone.device != dev:
+            was = tone.stream is not None
+            tone.stop()
+            tone.device, tone.failed = dev, False
+            if was:
+                tone.start()
+
+    def _on_device(self):
+        self.audio.choose("speakers", self.out_box.currentData())
+        self.audio.choose("mic", self.in_box.currentData())
+        self._tone_output()
+        self._restart_audio()
+
+    def _on_audio_setting(self, *_):
+        new = dict(audio_host=self.audio_host.text().strip(), audio_port=str(self.audio_port.value()),
+                   audio_codec=self.codec.currentText(), audio_latency=self.latency.currentText())
+        if any(self.cfg.get(k) != v for k, v in new.items()):
+            self.cfg.update(new)
+            self._restart_audio()
+
+    def _restart_audio(self):
+        self.save_cfg()
+        if self.audio.running:
+            self.ptt_off(" (the audio was changed)")
+            self.audio.stop()
+            self.start_audio()
+
+    def start_audio(self):
+        self.audio_wanted = True
+        host = str(self.cfg.get("audio_host") or "").strip() or self.address
+        if not host:
+            return self.tell(False, "type the address of the radio's computer on the Server tab first")
+        ok, text = self.audio.start(host)
+        self.audio.follow_mode(self.radio.snapshot()["mode"])
+        self.audio_note.setText(text)
+        self.log(f"Audio: {'started, ' if ok else 'not started: '}{text}")
+        return ok
+
+    def _on_audio_button(self):
+        if self.audio.running:
+            self.audio_wanted = False
+            self.ptt_off(" (the audio was stopped)")
+            self.audio.stop()
+        else:
+            self.start_audio()
+
+    def _on_rescan(self):
+        """PortAudio only looks again when nothing is open, so everything that sounds is closed first."""
+        self.ptt_off(" (looking for sound devices)")
+        op, was = self.cw.op, self.audio.running
+        op.disconnect_key("looking for sound devices")
+        op.sidetone.stop()
+        self.cw.spot_btn.setChecked(False)
+        op.spot = False
+        self.audio.stop()
+        self.audio.scan(again=True)
+        self._fill_devices()
+        op.key_changed()
+        if was:
+            self.start_audio()
+
+    def _on_test_tone(self):
+        found, dev = self.audio.index("speakers")
+        try:
+            if not AUDIO_OK:
+                raise RuntimeError("the sounddevice package is missing")
+            if not found:
+                raise RuntimeError("that output is not plugged in")
+            QTimer.singleShot(1500, play_test_tone(dev))
+        except Exception as exc:
+            self.tell(False, f"the tone could not be played: {exc}")
+
+    def _show_filter(self, mode):
+        group = filter_group(mode)
+        if group == self.filter_shown:
+            return
+        self.filter_shown = group
+        self.filter_box.setEnabled(bool(group) and HAVE_NUMPY)
+        self.filter_box.setTitle(f"Receive filter: {group}" if group else "Receive filter")
+        if group:
+            on, low, high = self.audio.filter_settings(group)
+            _n, _m, _d, lows, highs = next(f for f in FILTER_GROUPS if f[0] == group)
+            for x, limits, value in ((self.f_low, lows, low), (self.f_high, highs, high)):
+                x.blockSignals(True)
+                x.setRange(*limits)
+                x.setValue(value)
+                x.blockSignals(False)
+            self.f_on.setChecked(on)
+        self.audio.follow_mode(mode)
+
+    def _on_filter(self, *_):
+        if self.filter_shown:
+            low = min(self.f_low.value(), self.f_high.value() - FILTER_MIN_WIDTH)
+            self.audio.keep_filter(self.filter_shown, self.f_on.isChecked(), max(self.f_low.minimum(), low),
+                                   self.f_high.value())
+            group, self.filter_shown = self.filter_shown, None
+            self._show_filter(next(f[1][0] for f in FILTER_GROUPS if f[0] == group))
+            self.save_cfg()
+
+    def _on_volume(self, v):
+        self.vol_lbl.setText(f"{v}%")
+        self.audio.set_volume(v)
+
+    def _on_mic_level(self, v):
+        self.mic_lbl.setText(f"{v}%")
+        self.audio.set_mic_level(v)
+
+    # ---- the Server tab ------------------------------------------------------------------------------------------------
+    def _server_tab(self, args):
+        w = QWidget()
+        lay = QVBoxLayout(w)
+        box = QGroupBox("Radio")
+        g = QGridLayout(box)
+        g.setColumnStretch(1, 1)
+        self.backend = QComboBox()
+        self.backend.addItems(BACKENDS)
+        kind = args.backend or self.cfg.get("backend", "cat")
+        self.backend.setCurrentText(next((k for k, v in BACKENDS.items() if v == kind), "Raw CAT (ser2net)"))
+        self.backend.activated.connect(self._show_port)
+        self.host_edit = QLineEdit(args.host or str(self.cfg.get("host", "")))
+        self.host_edit.setPlaceholderText("the radio's computer")
+        self.port_spin = QSpinBox()
+        self.port_spin.setRange(1, 65535)
+        self._show_port()
+        if args.port:
+            self.port_spin.setValue(args.port)
+        g.addWidget(QLabel("Connection"), 0, 0)
+        g.addWidget(self.backend, 0, 1, 1, 3)
+        for col, x in enumerate((QLabel("Address"), self.host_edit, QLabel("Port"), self.port_spin)):
+            g.addWidget(x, 1, col)
+        self.auto = QCheckBox("Connect when the program starts")
+        self.auto.setChecked(bool(self.cfg.get("auto_connect", True)))
+        self.auto.clicked.connect(lambda on: (self.cfg.update(auto_connect=on), self.save_cfg()))
+        g.addWidget(self.auto, 2, 0, 1, 4)
+        row = QHBoxLayout()
+        self.on_btn = self._button("Radio on", lambda: self._on_radio_power(True), "Switch the radio on")
+        self.off_btn = self._button("Radio off", lambda: self._on_radio_power(False), "Switch the radio off")
+        row.addWidget(self.on_btn)
+        row.addWidget(self.off_btn)
+        g.addLayout(row, 3, 0, 1, 4)
+        lay.addWidget(box)
+        lay.addWidget(QLabel("Log"))
+        self.log_box = QPlainTextEdit()
+        self.log_box.setReadOnly(True)
+        self.log_box.setMaximumBlockCount(500)
+        lay.addWidget(self.log_box, 1)
+        return w
+
+    def _show_port(self, *_):
+        """Each kind of connection has its own port, kept under the names that ft991a-panel.py uses."""
+        kind = BACKENDS[self.backend.currentText()]
+        self.port_spin.setValue(audio_whole(self.cfg.get(f"port_{kind}"), 4532 if kind == "hamlib" else 4533, 1, 65535))
+
+    def _on_radio_power(self, on):
+        if not self.radio.can_power:
+            self.tell(False, "it needs the Raw CAT connection")
+        elif self.radio.connected and (on or self._may()):
+            self.radio.power(on)
+            self.log(f"Radio {'on' if on else 'off'}: asked for")
+
+    def toggle_connect(self):
+        """The radio and its sound together."""
+        if self.radio.thread is not None:
+            self.ptt_off(" (disconnecting)")
+            self.cw.op.stop()                              # nothing may go on being sent unseen
+            self.cw.op.disconnect_key("the radio is not connected")
+            self._let_go()
+            self.audio_wanted = False
+            self.audio.stop()
+            self.radio.disconnect()
+            self.log("Disconnected")
+            return
+        self.address = self.host_edit.text().strip()
+        if not self.address:
+            self.tabs.setCurrentIndex(2)
+            self.tell(False, "type the address of the radio's computer first")
+            return
+        kind = BACKENDS[self.backend.currentText()]
+        self.cfg.update({"host": self.address, f"port_{kind}": self.port_spin.value(), "backend": kind})
+        self.save_cfg()
+        self.radio = (CatRadio if kind == "cat" else Radio)(self.log)
+        self.radio.connect(self.address, self.port_spin.value())
+        self.start_audio()
+
+    def _let_go(self):
+        """Before the connection is closed: stop a tuning cycle, and give what was asked for time to be sent."""
+        if self.radio.connected:
+            if self.tune_until:
+                self.radio.tune_stop()
+                self.tune_until = 0.0
+            time.sleep(0.3)
+        self._set_busy()
+
+    def toggle_cw(self):
+        if self.cw.isVisible():
+            self.cw.close()
+        else:
+            self.cw.show()
+            self.cw.raise_()
+            self.cw.activateWindow()
+
+    # ---- ten times a second -------------------------------------------------------------------------------------------
+    def refresh(self):
+        while True:
+            try:
+                text = self.logq.get_nowait()
+            except queue.Empty:
+                break
+            self.log_box.appendPlainText(time.strftime("%H:%M:%S  ") + text)
+            self.status.setText(text)
+        radio, now = self.radio, time.monotonic()
+        s = radio.snapshot()
+        busy = radio.thread is not None
+        live = radio.connected and time.time() - s["last_rx"] < STALE_AFTER
+        self._watch_transmit(s, now)
+        text, colour = (("Not connected", "#9e9e9e") if not busy else ("Connecting…", "#fb8c00") if not radio.connected
+                        else ("No answer: is the radio on?", "#fb8c00") if not live else
+                        ("Tuning", "#e53935") if s["tuning"] else
+                        ("TRANSMITTING", "#e53935") if s["ptt"] else ("Receiving", "#43a047"))
+        if text != self.state.text():
+            self.state.setText(text)
+            self.state.setStyleSheet("font-weight: bold;" + (f" color: {colour};" if s["ptt"] and live else ""))
+            self.lamp.setStyleSheet(f"background-color: {colour}; border-radius: 7px;")
+        self.connect_btn.setText("Disconnect" if busy else "Connect")
+        for w in (self.host_edit, self.port_spin, self.backend):
+            w.setEnabled(not busy)
+        self._show_radio(s, live)
+        self._show_meters(s, live, now)
+        self._show_filter(s["mode"])
+        self.audio_btn.setText("Stop audio" if self.audio.running else "Start audio")
+        if now >= self.next_report:
+            self.next_report = now + 1.0
+            if self.audio.running:
+                self.audio_note.setText(self.audio.report()[1])
+            elif not self.audio_wanted:
+                self.audio_note.setText("The audio is not running. Connect starts it with the radio.")
+        self.cw_btn.setDown(self.cw.isVisible())
+        if self.isVisible() and self.tabs.currentIndex() == 0:
+            self.functions.refresh()
+
+    def _watch_transmit(self, s, now):
+        if self.ptt_until and not self.radio.connected:
+            self.ptt_off(": the connection was lost. The radio's own time-out (menu 036) ends the transmission")
+        elif self.ptt_until and now > self.ptt_until:
+            self.ptt_off(" (it was on too long)")
+        if self.tune_until:
+            if now > self.tune_until:
+                self.radio.tune_stop()
+                self.tune_until = 0.0
+                self.log("Tuning took too long, and was stopped")
+            elif not s["tuning"] and not s["ptt"] and now > self.tune_until - TUNE_LIMIT + 2.0:
+                self.tune_until = 0.0
+                self.log("Tuning finished")
+        self._set_busy()
+
+    def _pick(self, box, index, name):
+        if self._free(name) and index != box.currentIndex() and not box.view().isVisible():
+            box.setCurrentIndex(index)
+
+    def _show_radio(self, s, live):
+        radio, raw = self.radio, self.radio.units == "raw"
+        for v, key in (("A", "freq"), ("B", "freq_b")):
+            self.vfo[v].setEnabled(live and s[key] is not None)
+            if s[key] is not None and (self._free("vfo" + v) or s[key] == self.vfo[v].hz):
+                self.vfo[v].set_hz(s[key])
+        split = bool(s["split"])
+        for v, role in (("A", "receive" if split else "receive and transmit"), ("B", "transmit" if split else "")):
+            self.vfo_name[v].setText(f"VFO {v}" + (f": {role}" if role and live else ""))
+        for w in (self.mode, self.band, self.power, self.ptt, self.tune_btn, self.split):
+            w.setEnabled(live or w is self.ptt and bool(self.ptt_until))
+        self._pick(self.mode, self.mode.findData(s["mode"]), "mode")
+        name = band_of(s["freq"])
+        self._pick(self.band, self.band.findText(name) if name else -1, "band")
+        if live and name and s["mode"] and not s["ptt"] and self._free("band") and self._free("vfoA") and self._free("mode"):
+            self.band_mem[name] = [s["freq"], s["mode"]]
+            self.cfg["band_memory"] = self.band_mem
+        family = bw_family(s["mode"], s["data_mode"]) if radio.can_bw else None
+        steps = bw_steps(family) if family else []
+        if [self.bw.itemData(i) for i in range(self.bw.count())] != steps:
+            self.bw.clear()
+            for hz in steps:
+                self.bw.addItem(f"{hz} Hz", hz)
+        known = bool(steps) and s["bw_idx"] is not None and s["narrow"] is not None
+        self.bw.setEnabled(live and known)
+        if known:
+            self._pick(self.bw, self.bw.findData(bw_hz(family, s["narrow"], s["bw_idx"])), "bw")
+        self.agc.setEnabled(live and s["agc"] is not None)
+        if s["agc"] is not None:
+            self._pick(self.agc, self.agc.findText(radio.AGC_NAME.get(s["agc"], "")), "agc")
+        for w, value, name in ((self.split, split, "split"), (self.atu, bool(s["tuner"]), "atu")):
+            if self._free(name) and w.isChecked() != value:
+                w.setChecked(value)
+        self.atu.setEnabled(live and s["tuner"] is not None and not s["tuning"])
+        self.atu.setText("ATU in line" if self.atu.isChecked() else "ATU bypassed")
+        self.tune_btn.setText("Stop tuning" if self.tune_until or s["tuning"] else "ATU Tune")
+        tx_hz = (s["freq_b"] if split else s["freq"]) or 0
+        most = 50 if tx_hz > 100_000_000 else 100
+        if self.power.maximum() != most:
+            self.power.setMaximum(most)
+        if s["power_w"] is not None and self._free("power") and not self.power.isSliderDown():
+            self.power.setValue(s["power_w"])
+        for w in (self.on_btn, self.off_btn):
+            w.setEnabled(raw and radio.connected)
+
+    def _peak(self, key, value, now, keying):
+        """While CW is keyed the readings come and go with the elements: hold the highest for a moment."""
+        old, at = self.meter_peak.get(key, (0, 0.0))
+        if keying and value < old and now - at < 0.7:
+            return old
+        self.meter_peak[key] = (value, now)
+        return value
+
+    def _show_meters(self, s, live, now):
+        m, raw = self.meters, self.radio.units == "raw"
+        rx, mic = self.audio.levels()
+        for key, value, on in (("rx", rx, self.audio.running), ("mic", mic, self.audio.mic_live)):
+            if on:
+                m[key].show_value(value, "", MeterBar.AMBER if value > 0.95 else MeterBar.BLUE)
+            else:
+                m[key].idle()
+        op = self.cw.op
+        if op.sender.recently(0.3) or op.link.waiting:
+            self.live_until = now + 0.9
+        keying = now < self.live_until
+        if live and not s["ptt"] and (s["s_raw"] if raw else s["s_db"]) is not None:
+            if raw:
+                value, s9 = s["s_raw"], max(1, audio_whole(self.cfg.get("s9_raw"), S9_RAW, 1, 254))
+                over = 60.0 * (value - s9) / (255 - s9)
+                text = f"{9 * value / s9:.0f}" if value <= s9 else f"9+{over:.0f} dB"
+                m["s"].show_value(value / 255, text, MeterBar.BLUE if value <= s9 else MeterBar.AMBER)
+            else:
+                db = s["s_db"]
+                m["s"].show_value((db + 54) / 114, f"{max(0, 9 + db / 6):.0f}" if db <= 0 else f"9+{db:.0f} dB",
+                                  MeterBar.BLUE if db <= 0 else MeterBar.AMBER)
+        else:
+            m["s"].idle()
+        if not (live and (s["ptt"] or keying)):
+            for key in ("po", "swr", "alc"):
+                m[key].idle()
+            return
+        ends = "_raw" if raw else ""
+        po = self._peak("po", (s["po_raw"] if raw else s["po_w"]) or 0, now, keying)
+        watts = corrected(self.cfg.get("cal_po" + ends) or [], po, 0.0)
+        watts = po if watts is None and not raw else watts
+        full = 50.0 if self.power.maximum() == 50 else 100.0
+        if watts is None:                                      # not calibrated: do not make up watts
+            m["po"].show_value(po / 255, f"{po / 2.55:.0f}% of scale")
+        else:
+            m["po"].show_value(watts / full, f"{watts:.0f} W")
+        swr = self._peak("swr", (s["swr_raw"] if raw else s["swr"]) or 0, now, keying)
+        ratio = corrected(self.cfg.get("cal_swr" + ends) or [], swr, 1.0)
+        ratio = max(1.0, swr) if ratio is None and not raw else ratio
+        if ratio is None:
+            m["swr"].show_value(swr / 255, f"{swr / 2.55:.0f}% of scale")
+        else:
+            m["swr"].show_value((ratio - 1) / 4, f"{ratio:.1f}", MeterBar.RED if ratio >= 3 else
+                                MeterBar.AMBER if ratio >= 2 else MeterBar.GREEN)
+        alc = min(1.0, ALC_SCALE * ((s["alc_raw"] or 0) / 255 if raw else s["alc"] or 0.0))
+        alc = self._peak("alc", alc, now, keying)
+        m["alc"].show_value(alc, f"{100 * alc:.0f}%", MeterBar.RED if alc > 0.5 else MeterBar.AMBER if alc > 0.25
+                            else MeterBar.GREEN)
+
+    def closeEvent(self, ev):
+        if not self.closing:
+            self.closing = True
+            self.timer.stop()
+            self.cfg["cw_open"] = self.cw.isVisible()
+            self.ptt_off(" (closing)")
+            self.cw.shutdown()
+            self.cw.close()
+            self._let_go()
+            self.audio.stop()
+            self.radio.disconnect()
+            self.save_cfg()
+        ev.accept()
+        QApplication.instance().quit()

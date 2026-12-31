@@ -231,6 +231,12 @@ class Sim:
             if c == "SV":
                 self.freq, self.freq_b = self.freq_b, self.freq
                 return None
+            if c == "AB":                                 # VFO A is copied to B, and B to A
+                self.freq_b = self.freq
+                return None
+            if c == "BA":
+                self.freq = self.freq_b
+                return None
             if c == "FB":
                 return f"FB{self.freq_b:09d};"
             if c.startswith("FB") and len(c) == 11:

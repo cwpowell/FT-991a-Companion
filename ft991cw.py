@@ -366,6 +366,7 @@ class Sidetone:
         self.failed = False                   # once it cannot start it is not tried again on every key press
         self.spot = False                     # SPOT: the tone is held on, to tune a signal to its pitch
         self._phase, self._level, self.rate = 0.0, 0.0, 48000
+        self.device = None                    # the sound output; None is the system's default
 
     def start(self):
         if self.stream is not None:
@@ -389,7 +390,7 @@ class Sidetone:
             self._level = target
 
         try:
-            self.stream = sd.OutputStream(samplerate=self.rate, channels=1, dtype="float32", latency="low",
+            self.stream = sd.OutputStream(device=self.device, samplerate=self.rate, channels=1, dtype="float32", latency="low",
                                           callback=callback)
             self.stream.start()
         except Exception as exc:
