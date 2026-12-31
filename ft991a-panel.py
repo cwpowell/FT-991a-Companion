@@ -686,7 +686,10 @@ class Node:
                     data = self.txq.get_nowait()
                 except queue.Empty:
                     data = b""  # nothing ready this tick
-                next_t += interval if self.txq.qsize() < 3 else interval * 0.9
+                # TCI keeps about a dozen frames waiting on purpose (tcibridge.LEAD_S). That is no
+                # pile-up: hurrying then overflows the server's buffer, which drops 10% of the signal.
+                piled = max(3, 200 // self.args.frame_ms) if self.ext_tx else 3
+                next_t += interval if self.txq.qsize() < piled else interval * 0.9
                 now = time.monotonic()
                 if next_t < now - 0.05:  # fell behind (e.g. system stall): restart the clock
                     next_t = now
@@ -1017,6 +1020,9 @@ BANDS = [("160m", 1_800_000, 2_000_000, 1_900_000, "LSB"),
          ("2m", 144_000_000, 148_000_000, 146_520_000, "FM"),
          ("70cm", 420_000_000, 450_000_000, 446_000_000, "FM")]
 BAND_BY_NAME = {b[0]: b for b in BANDS}
+# the radio's own number for each band, for its BS (band select) command
+CAT_BAND = {"160m": 0, "80m": 1, "60m": 2, "40m": 3, "30m": 4, "20m": 5, "17m": 6, "15m": 7,
+            "12m": 8, "10m": 9, "6m": 10, "2m": 15, "70cm": 16}
 
 
 def band_of(hz):
@@ -1603,6 +1609,26 @@ class CatRadio:
         self.send(f"{'FA' if which == 'A' else 'FB'}{hz:09d};")
         self.send("FA;" if which == "A" else "FB;")
         self.send("IF;")
+
+    def go_to(self, hz):
+        """Tune VFO A for a program. A frequency by itself moves the VFO but leaves the radio on the
+        old band's settings, so on another band press the radio's band key first (BS), as Hamlib
+        does. It brings back what was last used there, and it doesn't work in split."""
+        s = self.snapshot()
+        band = band_of(hz)
+        if band is None or band == band_of(s.get("freq")):
+            self.set_freq("A", hz)
+            return
+        split = bool(s.get("split"))
+        if split:
+            self.send("FT2;")
+        self.send(f"BS{CAT_BAND[band]:02d};")
+        self.set_freq("A", hz)
+        self.send(f"FA{hz:09d};")              # again, in case the radio was still changing band
+        if split:
+            self.send("FT3;")
+        for cmd in ("FA;", "IF;", "FT;", "NA0;", "SH0;", "PC;"):
+            self.send(cmd)
 
     def set_bandwidth(self, narrow, idx, change_narrow):
         """Set the NARROW state first (the index means different widths in each), then the width."""

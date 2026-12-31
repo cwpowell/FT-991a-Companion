@@ -28,7 +28,7 @@ as much as was asked for, so the pace is set here by the audio frame clock.
 What this needs from the panel:
   radio  the panel's radio object: .snapshot() (a dict: freq, freq_b, mode, split, ptt,
          power_w), .connected, .set_freq("A" or "B", hz), .set_mode(ham), .set_split(bool),
-         .set_power(watts), .set_ptt(bool)
+         .set_power(watts), .set_ptt(bool), and, if it has it, .go_to(hz): VFO A, with its band
   host   .rate and .frame (the audio engine's sample rate and samples per frame),
          .tx_begin() -> "" or the reason it can't, .tx_push(pcm), .tx_backlog() (frames waiting),
          .tx_ok(), .tx_end(), .meters() -> (watts, swr), .s_dbm(), .operator_keying() -> bool,
@@ -433,8 +433,11 @@ class TciBridge:
                     hz = int(float(args[-1]))
                     if VFO_LOW <= hz <= VFO_HIGH:
                         change = hz != cur
-                        if change:
-                            radio.set_freq(which, hz)
+                        if change:           # go_to also changes the radio's band
+                            if which == 'A' and hasattr(radio, 'go_to'):
+                                radio.go_to(hz)
+                            else:
+                                radio.set_freq(which, hz)
                         self._answer(c, key, hz, asked=change)
                         return
                 self._answer(c, key, cur or self._freq('A'))

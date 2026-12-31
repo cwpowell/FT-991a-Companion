@@ -69,6 +69,8 @@ class Sim:
         self.freq = 14074000
         self.freq_b = 7074000
         self.tx_vfo = 0          # 0 = VFO-A transmits, 1 = VFO-B transmits (CAT command FT)
+        self.band = 5            # the band selected with BS: 5 is 20 m. FA alone doesn't change it
+        self.stack = {}          # band -> (freq, mode, narrow, width) last used there
         self.bw_idx = 14         # SH: SSB wide index 14 = 2400 Hz
         self.narrow = 0          # NA: 0 wide, 1 narrow
         self.data_mode = 1       # menu 062: 0 PSK, 1 OTHER
@@ -238,6 +240,16 @@ class Sim:
                 return f"FT{self.tx_vfo};"
             if c in ("FT2", "FT3"):
                 self.tx_vfo = int(c[2]) - 2
+                return None
+            if c.startswith("BS") and len(c) == 4 and c[2:].isdigit():      # select a band
+                if self.tx_vfo == 1 or int(c[2:]) > 16:                   # not in split
+                    return "?;"
+                self.stack[self.band] = (self.freq, self.mode, self.narrow, self.bw_idx)
+                self.band = int(c[2:])
+                start = {0: 1900000, 1: 3800000, 2: 5330500, 3: 7200000, 4: 10130000, 5: 14200000, 6: 18130000,
+                         7: 21300000, 8: 24950000, 9: 28400000, 10: 50125000, 15: 146520000, 16: 446000000}
+                self.freq, self.mode, self.narrow, self.bw_idx = self.stack.get(
+                    self.band, (start.get(self.band, self.freq), "1" if self.band in (0, 1, 3) else "2", 0, 20))
                 return None
             if c == "FA":
                 return f"FA{self.freq:09d};"

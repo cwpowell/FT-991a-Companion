@@ -90,7 +90,8 @@ if HAVE_OPUS:
     except Exception:
         pass
 
-__version__ = ("2026-11-07a --pin-playback pins the radio's playback volume at its own level (to set the "
+__version__ = ("2026-12-31a the delay goes back to normal by itself after a burst, and the status line counts sound "
+               "device errors and clipping; 2026-11-07a --pin-playback pins the radio's playback volume at its own level (to set the "
                "transmit drive); 2026-10-26a --pin-volumes keeps PulseAudio volumes up; --wait also recovers when the "
                "audio devices disappear; listen-only (rx_only) option; waits for missing audio "
                "devices; strict-clock pacing, Opus options")
@@ -419,6 +420,9 @@ class Node:
         self.out_peak = 0
         self.last_in_cb = self.last_out_cb = 0.0   # when each audio callback last ran (watchdog)
         self.warned = set()
+        self.dev_in_err = self.dev_out_err = 0     # times the sound system lost captured or late playback audio
+        self.clipped = 0                           # captured frames at full scale: the radio's level is too high
+        self.trimmed = 0                           # frames of silence dropped to get back to the normal delay
         self._snap_t = time.time()
         self._snap_bytes = 0
 
@@ -499,6 +503,8 @@ class Node:
     # ---- audio callbacks -------------------------------------------------
     def in_cb(self, indata, frames, t, status):
         self.last_in_cb = time.monotonic()
+        if status:
+            self.dev_in_err += 1
         data = bytes(indata)
         if self.in_gain != 1.0:
             data = _apply_gain(data, self.in_gain)
@@ -508,11 +514,20 @@ class Node:
         p = _peak(data)
         if p > self.in_peak:
             self.in_peak = p
+        if p >= 32700:
+            self.clipped += 1
         self.txq.put(data)
 
     def out_cb(self, outdata, frames, t, status):
         self.last_out_cb = time.monotonic()
+        if status:
+            self.dev_out_err += 1
         f = self.jb.pop()
+        # Audio that came in a burst leaves the buffer full, and it used to stay so, late, until a
+        # restart. Skip silence, never a signal, until the delay is the normal one again.
+        if self.is_server and f is not None and self.jb.level() > self.jb.prefill + 2 and _peak(f) < 8:
+            self.trimmed += 1
+            f = self.jb.pop()
         if f is None:
             outdata[:] = self.silence_out
         else:
@@ -799,6 +814,7 @@ class Node:
                     late=self.late, tx_err=self.tx_err, tx_pkts=self.tx_pkts,
                     loss_events=self.loss_events, max_gap=self.max_gap,
                     underruns=self.jb.underruns, dropped=self.jb.overflows,
+                    dev_in=self.dev_in_err, dev_out=self.dev_out_err, clipped=self.clipped, trimmed=self.trimmed,
                     buf=self.jb.level())
 
     # ---- command-line runner ---------------------------------------------
@@ -836,7 +852,8 @@ class Node:
                       f"txgap(tight/slow/max)={s['tx_tight']}/{s['tx_slow']}/"
                       f"{s['tx_gap_max']:.0f}ms "
                       f"bad={s['bad']} underruns={s['underruns']} "
-                      f"dropped={s['dropped']} buf={s['buf']}")
+                      f"dropped={s['dropped']} buf={s['buf']} trimmed={s['trimmed']} "
+                      f"device(in/out)={s['dev_in']}/{s['dev_out']} clipped={s['clipped']}")
         except KeyboardInterrupt:
             print("\nStopping.")
         finally:
