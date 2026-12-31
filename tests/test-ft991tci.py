@@ -2,17 +2,17 @@
 # FT-991A Companion
 # Copyright (C) 2026  Charles W. Powell, NK8O
 # SPDX-License-Identifier: GPL-3.0-or-later
-"""Tests for tcibridge.py with a stand-in radio, stand-in audio hooks and a raw WebSocket client.
+"""Tests for ft991tci.py with a stand-in radio, stand-in audio hooks and a raw WebSocket client.
 Needs numpy. No radio, sound card or Tk.
 
-    python3 tests/test-tcibridge.py          (a failure is reported with its name)
+    python3 tests/test-ft991tci.py          (a failure is reported with its name)
 """
 import os, queue, socket, struct, sys, threading, time, unittest
 
 import numpy as np
 
 sys.path.insert(0, os.path.join(os.path.dirname(os.path.abspath(__file__)), ".."))
-from tcibridge import TciBridge, Resampler  # noqa: E402
+from ft991tci import TciBridge, Resampler  # noqa: E402
 
 
 class Radio:

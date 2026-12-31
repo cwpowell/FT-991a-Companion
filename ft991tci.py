@@ -7,7 +7,7 @@
 # Foundation, either version 3 of the License, or (at your option) any later
 # version. See the LICENSE file or <https://www.gnu.org/licenses/>.
 """
-tcibridge.py - a TCI server for the FT-991A panel, so WSJT-X, WSJT-Z, JTDX and other
+ft991tci.py - a TCI server for the FT-991A panel, so WSJT-X, WSJT-Z, JTDX and other
 digital-mode programs can use the radio with no virtual serial port and no virtual audio cable.
 
 TCI is Expert Electronics' Transceiver Control Interface: one WebSocket that carries control as
@@ -35,7 +35,7 @@ What this needs from the panel:
          .bandwidth() -> the receive bandwidth in Hz or None, .set_bandwidth(hz) -> the one set or None
   and the panel gives received audio to rx_audio(pcm_or_None, rate, samples).
 
-Derived from k3panel's tcibridge.py (NK8O, GPL-3.0-or-later). Details of what the WSJT-X family
+Derived from k3panel's TCI server, k3tci.py (NK8O, GPL-3.0-or-later). Details of what the WSJT-X family
 expects follow K4 Companion's TCI server by Dale Farnsworth (GPL-3.0-or-later).
 
 Only programs on this computer can connect: whatever connects can key the radio.

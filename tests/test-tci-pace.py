@@ -26,7 +26,7 @@ def speed(frame_ms, seconds=3.0):
     """Packets sent in a while, as a share of what the audio's own speed asks for."""
     node = fp.Node(fp.make_args(host="127.0.0.1", frame_ms=frame_ms, codec="pcm"), False, log=lambda m: None)
     node.sock, node.peer, node.ext_tx = Sock(), ("127.0.0.1", 1), True
-    lead = 120 // frame_ms                    # what tcibridge.py keeps in hand
+    lead = 120 // frame_ms                    # what ft991tci.py keeps in hand
     stop = threading.Event()
     def feed():
         while not stop.is_set():

@@ -1,18 +1,26 @@
 # Changelog
 
-## Unreleased
+## 1.9.0
 
-- **The audio bridge on the server recovers by itself.** A burst of audio could leave its buffer full, and the transmit
-  audio about a third of a second late, until the bridge was restarted. It now skips silence (never a signal) until the
-  delay is normal. The status line also counts errors reported by the sound device and captured audio at full scale, to
-  show why received audio sounds bad.
-- **Fixed: nobody could decode what a TCI program transmitted.** The panel sent the audio 10% too fast, so the bridge on
+If you transmit with a TCI program (WSJT-X, WSJT-Z, JTDX, JS8), update: with 1.8.0 its signal could not be decoded.
+
+- **Fixed: nobody could decode what a TCI program transmitted.** The panel sent the audio 11% too fast, so the bridge on
   the server threw a tenth of it away, in pieces, all through the transmission. Power, ALC and SWR looked normal. TCI
   keeps about a tenth of a second of audio waiting on purpose, and the panel took that for a backlog to hurry through.
-  Speech and FreeDV (microphone or cable) were not affected. New test: `tests/test-tci-pace.py`.
+  Speech and FreeDV through the microphone or a cable were not affected. Checked on the air: a JS8 CQ on 40 m, with no
+  reports at all before, was heard by 31 stations across the United States. New test: `tests/test-tci-pace.py`.
 - **Fixed: a band change from a TCI program moved VFO A but left the radio on the old band's settings.** The panel now
   selects the band on the radio (the BS command) before it sends the frequency, as Hamlib does for this radio. Needs
-  the Raw CAT connection; with Hamlib's rigctld, Hamlib does it. Tuning from the panel itself is unchanged.
+  the Raw CAT connection; with Hamlib's rigctld, Hamlib does it. Tuning from the panel itself is unchanged. New test:
+  `tests/test-tci-band.py`.
+- **The audio bridge on the server recovers by itself** (`audio-bridge.py`; copy it to the radio's computer). A burst of
+  audio could leave its buffer full, and the transmit audio about a third of a second late, until the bridge was
+  restarted. It now skips silence, never a signal, until the delay is normal. The status line also counts errors
+  reported by the sound device (`device`) and captured audio at full scale (`clipped`), to show why received audio
+  sounds bad. The panel works with the old bridge too.
+- **`tcibridge.py` is now `ft991tci.py`.** k3panel had a file of the same name, and with both programs copied into one
+  folder, one overwrote the other. If you run the panel from its source, keep `ft991tci.py` beside `ft991a-panel.py`,
+  and delete the old `tcibridge.py`. The installers include it.
 
 ## 1.8.0
 

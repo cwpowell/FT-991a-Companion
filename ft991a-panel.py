@@ -72,7 +72,7 @@ Meter values come from Hamlib's own calibration tables. If your wattmeter disagr
 "Cal PO" / "Cal SWR" while transmitting into a dummy load to add correction points.
 """
 APP_NAME = "FT-991a Companion"                   # shown in the title bar, --version and the report
-__version__ = "1.8.0"      # shown in the title bar; the installers and the report use it too
+__version__ = "1.9.0"      # shown in the title bar; the installers and the report use it too
 
 import argparse
 import json
@@ -686,7 +686,7 @@ class Node:
                     data = self.txq.get_nowait()
                 except queue.Empty:
                     data = b""  # nothing ready this tick
-                # TCI keeps about a dozen frames waiting on purpose (tcibridge.LEAD_S). That is no
+                # TCI keeps about a dozen frames waiting on purpose (ft991tci.LEAD_S). That is no
                 # pile-up: hurrying then overflows the server's buffer, which drops 10% of the signal.
                 piled = max(3, 200 // self.args.frame_ms) if self.ext_tx else 3
                 next_t += interval if self.txq.qsize() < piled else interval * 0.9
@@ -5635,7 +5635,7 @@ class RadioRef:
 
 
 class TciHost:
-    """What tcibridge.py needs from the panel's audio engine and meters. Its methods run on the
+    """What ft991tci.py needs from the panel's audio engine and meters. Its methods run on the
     TCI server's own threads, so nothing here touches Tk: it uses the audio Node and values that
     the panel's own tick stores."""
 
@@ -6399,7 +6399,7 @@ class Panel:
         self.refresh_audio_devices(reinit=False)
         self.update_adv_states()
 
-    # ---- TCI server (tcibridge.py) ---------------------------------------------------------------
+    # ---- TCI server (ft991tci.py) ---------------------------------------------------------------
     def tci_toggle(self):
         """Start or stop the TCI server for other programs on this computer."""
         if not self.tci_on.get():
@@ -6417,16 +6417,16 @@ class Panel:
             self.tci_status.set("The port must be a number from 1024 to 65535.")
             return
         try:
-            import tcibridge
+            import ft991tci
         except ImportError as exc:
             self.tci_on.set(False)
-            self.tci_status.set(f"TCI is not available: tcibridge.py is missing ({exc}).")
+            self.tci_status.set(f"TCI is not available: ft991tci.py is missing ({exc}).")
             return
         if not HAVE_NUMPY:
             self.tci_on.set(False)
             self.tci_status.set("TCI needs numpy (pip install numpy).")
             return
-        bridge = tcibridge.TciBridge(RadioRef(self), self.tci_host, log=self.logq.put)
+        bridge = ft991tci.TciBridge(RadioRef(self), self.tci_host, log=self.logq.put)
         bridge.level = max(0.01, min(1.0, float(self.tci_level.get()) / 100.0))
         try:
             bridge.start(port)
@@ -8169,8 +8169,8 @@ def save_license(folder):
 
 
 def run_selftest(path):
-    """Write a short report of what this (packaged) program can see: Tk, the sound library and
-    the Opus library. A build runs it to prove that everything was really bundled. Returns the
+    """Write a short report of what this (packaged) program can see: Tk, the sound library,
+    the Opus library, the TCI server. A build runs it to prove that everything was really bundled. Returns the
     exit code: 1 if anything failed."""
     rows = []
 
@@ -8213,6 +8213,12 @@ def run_selftest(path):
         return f"numpy {np.__version__}, noise reduction ran"
 
     check("numpy (noise reduction)", numpy_ok)
+
+    def tci_server():
+        import ft991tci                             # loaded only when TCI is turned on, so easily left out
+        return f"ft991tci, {ft991tci.TciBridge.__name__}"
+
+    check("TCI server", tci_server)
 
     def licences():
         d = license_dir()

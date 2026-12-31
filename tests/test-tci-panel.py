@@ -3,7 +3,7 @@
 # Copyright (C) 2026  Charles W. Powell, NK8O
 # SPDX-License-Identifier: GPL-3.0-or-later
 """The panel's side of the TCI server: TciHost, the audio Node hooks and the S-meter conversion,
-with stand-ins for the window. (tests/test-tcibridge.py tests the server itself.)
+with stand-ins for the window. (tests/test-ft991tci.py tests the server itself.)
 
     python3 tests/test-tci-panel.py        ("WRONG" marks a failure)
 """
@@ -19,7 +19,7 @@ except ImportError:
         sys.modules[n] = mock.MagicMock()
 spec = importlib.util.spec_from_file_location("ft991a_panel", os.path.join(ROOT, "ft991a-panel.py"))
 fp = importlib.util.module_from_spec(spec); sys.modules["ft991a_panel"] = fp; spec.loader.exec_module(fp)
-import tcibridge                                      # must be importable next to the panel
+import ft991tci                                      # must be importable next to the panel
 
 class Radio:
     units = "raw"
