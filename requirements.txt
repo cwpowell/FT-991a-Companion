@@ -10,3 +10,5 @@ opuslib
 # Optional, for the HaliKey MIDI key or paddles: python-rtmidi (it runs in a helper process, never in the panel).
 python-rtmidi
 # keying-daemon.py, on the radio's computer, needs pyserial (pip install pyserial); the panel does not.
+# Only for ft991a-companion.py, the Qt 6 version that is being built (ft991a-panel.py does not need it):
+PyQt6

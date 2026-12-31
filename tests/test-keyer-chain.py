@@ -10,7 +10,7 @@ jitter buffer, a straight key).
     python3 tests/test-keyer-chain.py          ("WRONG" marks a failure)
 """
 import importlib.util, os, sys
-HERE = os.path.dirname(os.path.abspath(__file__)); ROOT = os.path.dirname(HERE)
+HERE = os.path.dirname(os.path.abspath(__file__)); ROOT = os.path.dirname(HERE); sys.path.insert(0, ROOT)
 def _load(name, filename):
     spec = importlib.util.spec_from_file_location(name, os.path.join(ROOT, filename))
     module = importlib.util.module_from_spec(spec); sys.modules[name] = module; spec.loader.exec_module(module); return module

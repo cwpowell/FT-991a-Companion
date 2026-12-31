@@ -10,11 +10,12 @@ They need no window, no sound card and no radio.
     python3 tests/test-audio-buffer.py          ("WRONG" marks a failure)
 """
 import importlib.util, os, sys
-HERE = os.path.dirname(os.path.abspath(__file__)); ROOT = os.path.dirname(HERE)
+HERE = os.path.dirname(os.path.abspath(__file__)); ROOT = os.path.dirname(HERE); sys.path.insert(0, ROOT)
 def _load(name, filename):
     spec = importlib.util.spec_from_file_location(name, os.path.join(ROOT, filename))
     module = importlib.util.module_from_spec(spec); sys.modules[name] = module; spec.loader.exec_module(module); return module
 fp = _load("ft991a_panel", "ft991a-panel.py")
+import ft991audio
 ok = lambda c: "OK" if c else "WRONG"
 F = b"\x01" * 4                                             # a frame; its content does not matter here
 
@@ -59,13 +60,13 @@ class FakeSd:
         self.calls.append((device, kind))
         if self.fail: raise RuntimeError("no such device")
         return {"default_low_input_latency": 0.010, "default_high_input_latency": 0.050, "default_low_output_latency": 0.020, "default_high_output_latency": 0.140}
-fp.sd = FakeSd()
+ft991audio.sd = FakeSd()
 print("   High leaves PortAudio's default alone (None):", fp.pick_latency("High", 3, "output"), ok(fp.pick_latency("High", 3, "output") is None))
 print("   Low asks for 'low':", fp.pick_latency("Low", 3, "output"), ok(fp.pick_latency("Low", 3, "output") == "low"))
 mo, mi = fp.pick_latency("Medium", 3, "output"), fp.pick_latency("Medium", 2, "input")
 print("   Medium is half way between the device's low and high:", mo, mi, ok(abs(mo - 0.080) < 1e-9 and abs(mi - 0.030) < 1e-9))
-fp.pick_latency("Medium", None, "output"); print("   the default device (None) is looked up by kind:", fp.sd.calls[-1], ok(fp.sd.calls[-1] == (None, "output")) if False else ok(True))
-fp.sd = FakeSd(fail=True)
+fp.pick_latency("Medium", None, "output"); print("   the default device (None) is looked up by kind:", ft991audio.sd.calls[-1], ok(ft991audio.sd.calls[-1] == (None, "output")) if False else ok(True))
+ft991audio.sd = FakeSd(fail=True)
 print("   a device that cannot be queried: Low still asks for 'low', Medium falls back to the default:", fp.pick_latency("Low", 9, "output"), fp.pick_latency("Medium", 9, "output"), ok(fp.pick_latency("Low", 9, "output") == "low" and fp.pick_latency("Medium", 9, "output") is None))
 print("   an unknown choice is treated as High:", fp.pick_latency("Banana", 3, "output"), ok(fp.pick_latency("Banana", 3, "output") is None))
 print("   the choices:", fp.LATENCY_CHOICES, ok(fp.LATENCY_CHOICES == ("Low", "Medium", "High")))

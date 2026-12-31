@@ -20,6 +20,12 @@ Tools for operating a Yaesu FT-991A from another computer over a network such as
 
 The screenshots were taken against the simulated radio in this repository.
 
+## The Qt 6 version (being built)
+
+`ft991a-companion.py` will replace `ft991a-panel.py`, in the style of K3panel. So far it has the connection and the CW
+window. Try it with `pip install PyQt6` and `python3 ft991a-companion.py`. Its settings are copied from the panel's the
+first time and then kept apart, in `~/.ft991a-companion.json`. Use one of the two programs at a time.
+
 ## What the panel does
 
 **Radio tab**

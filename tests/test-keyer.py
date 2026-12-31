@@ -10,11 +10,12 @@ Morse. They need no window and touch no radio.
     python3 tests/test-keyer.py          ("WRONG" marks a failure)
 """
 import importlib.util, os, sys
-HERE = os.path.dirname(os.path.abspath(__file__)); ROOT = os.path.dirname(HERE)
+HERE = os.path.dirname(os.path.abspath(__file__)); ROOT = os.path.dirname(HERE); sys.path.insert(0, ROOT)
 def _load(name, filename):
     spec = importlib.util.spec_from_file_location(name, os.path.join(ROOT, filename))
     module = importlib.util.module_from_spec(spec); sys.modules[name] = module; spec.loader.exec_module(module); return module
 fp = _load("ft991a_panel", "ft991a-panel.py")
+import ft991cw
 import importlib.util, sys, threading, time
 ok = lambda c: "OK" if c else "WRONG"
 class FakeSender:
@@ -119,10 +120,10 @@ reports = []; mon = fp.DeviceMonitor(reports.append); mon._midi(([0x90, 2, 5], 0
 print("   a MIDI message as the library delivers it:", reports, ok("note ON  note 2 velocity 5" in reports[0] and "12 ms" in reports[0] and mon.notes_seen == [2]))
 
 print("--- 6. a paddle held for far too long is let go")
-snd, tone = FakeSender(), FakeTone(); fp.MAX_BURST = 0.5; k = fp.Keyer(snd, tone); k.set_speed(40); said = []; k.log = said.append
+snd, tone = FakeSender(), FakeTone(); ft991cw.MAX_BURST = 0.5; k = fp.Keyer(snd, tone); k.set_speed(40); said = []; k.log = said.append
 k.paddle(D); time.sleep(1.2); edges = len(snd.edges); time.sleep(0.4)
 print("   after 0.5 s (the limit set for this test) the keyer stopped on its own:", "edges", edges, "->", len(snd.edges), "| abort sent:", snd.aborts >= 1, "|", [m[:60] for m in said], ok(len(snd.edges) == edges and snd.aborts >= 1 and any("stuck" in m for m in said)))
-fp.MAX_BURST = 30.0; k.close()
+ft991cw.MAX_BURST = 30.0; k.close()
 
 import json, tempfile
 def emit(helper, events, inp=None): helper.request({"cmd": "fake_emit", "events": [{"m": m, "d": d} for m, d in events], "input": inp}, "emitted")

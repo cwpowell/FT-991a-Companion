@@ -9,7 +9,7 @@ or its noise profile decays and then cannot climb back when receive returns.
 """
 import importlib.util, os, sys, types, time
 from unittest import mock
-HERE = os.path.dirname(os.path.abspath(__file__)); ROOT = os.path.dirname(HERE)
+HERE = os.path.dirname(os.path.abspath(__file__)); ROOT = os.path.dirname(HERE); sys.path.insert(0, ROOT)
 ok = lambda c: "OK" if c else "WRONG"
 import numpy as np
 try:

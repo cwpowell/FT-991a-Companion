@@ -1,5 +1,17 @@
 # Changelog
 
+## Unreleased: moving to Qt 6
+
+The panel is moving to Qt 6, to look and work like K3panel. It is done in stages; `ft991a-panel.py` stays the program to
+use until everything has moved.
+
+- **New: `ft991a-companion.py`, with K3panel's CW window** (`ft991cwwin.py`): a grid of macros in named profiles, F1 to
+  F12, serial numbers with cut numbers, and CW, Edit and Settings tabs. The keying is the same as before, through
+  cwdaemon or `keying-daemon.py`, and the radio's break-in, break-in delay, APF and sidetone level can be set there. It
+  needs PyQt6. It connects to the radio and sends CW, and nothing else yet. New test: `tests/test-qt-cw.py`.
+- **The radio, audio and CW code moved out of `ft991a-panel.py`**, unchanged, into `ft991cat.py`, `ft991audio.py` and
+  `ft991cw.py`, so that both programs can use it. Keep the three files beside the panel if you run it from source.
+
 ## 1.9.0
 
 If you transmit with a TCI program (WSJT-X, WSJT-Z, JTDX, JS8), update: with 1.8.0 its signal could not be decoded.

@@ -22,7 +22,7 @@
 #     macOS:    bash packaging/build-macos.sh
 #     Windows:  packaging\build-windows.bat
 #
-# The panel is one self-contained Python file, so there is little to collect. What the packaged
+# The panel is a few Python files kept together, which PyInstaller finds by itself. What the packaged
 # program needs besides Python and Tk is the Opus library, which is added here:
 #   Windows: Contributions/opus.dll
 #   macOS:   the path in the LIBOPUS environment variable (the build script sets it)
@@ -55,7 +55,7 @@ a = Analysis(
     binaries=binaries,
     # the licence files travel inside every packaged program (see license_dir() in the panel)
     datas=[(os.path.join(ROOT, name), "licenses") for name in ("LICENSE", "NOTICE.md", "THIRD-PARTY-LICENSES.txt")],
-    hiddenimports=["rtmidi", "ft991tci"],      # the HaliKey MIDI (used only in the helper process)
+    hiddenimports=["rtmidi", "ft991tci", "ft991audio", "ft991cat", "ft991cw"],      # the HaliKey MIDI (used only in the helper process)
     # numpy is needed (noise reduction); these are not, and leaving them out keeps the app smaller
     excludes=["matplotlib", "scipy", "pandas", "PIL"],
     noarchive=False,
