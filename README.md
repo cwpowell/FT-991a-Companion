@@ -20,7 +20,7 @@ Tools for operating a Yaesu FT-991A from another computer over a network such as
 
 The screenshots were taken against the simulated radio in this repository.
 
-**Version 2.0 is in preparation.** It is a new program, made with Qt 6 in the style of K3panel. It replaces
+**Version 2.0 is a new program, made with Qt 6 in the style of K3panel.** It replaces
 `ft991a-panel.py` (1.0 to 1.9), which is in the repository's history and in the 1.9.0 release, and it takes over that
 program's settings the first time. Not there yet, of what 1.9 has: the calibration of the power and SWR meters (one made in 1.9 is
 kept), **Copy report**, and a radio whose sound card is on this computer.
@@ -200,7 +200,7 @@ nothing while the radio sends dits, the radio's own keyer is answering the line:
 
 ## Status
 
-2.0 is in preparation (see `CHANGELOG.md`); the last release is 1.9.0. 2.0 is developed against the simulators in this
+Version 2.0.0 (see `CHANGELOG.md`). It is developed against the simulators in this
 repository. The maintainer uses a real FT-991A over ser2net from macOS and Linux. Please open an issue with what the log on
 the Server tab says if something misbehaves.
 

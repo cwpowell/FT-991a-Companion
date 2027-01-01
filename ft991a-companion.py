@@ -35,7 +35,7 @@ import sys
 from pathlib import Path
 
 APP_NAME = "FT-991A Companion"
-__version__ = "2.0.0a6"      # the installers use it too
+__version__ = "2.0.0"      # the installers use it too
 
 
 def run(args):

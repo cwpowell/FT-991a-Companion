@@ -1,6 +1,6 @@
 # Changelog
 
-## Unreleased: moving to Qt 6
+## 2.0.0
 
 The panel has moved to Qt 6, to look and work like K3panel: `ft991a-companion.py` replaces `ft991a-panel.py`.
 
