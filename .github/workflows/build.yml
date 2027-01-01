@@ -183,7 +183,7 @@ jobs:
           GH_TOKEN: ${{ github.token }}
         run: |
           TAG="v$PANEL_VERSION"
-          gh release create "$TAG" artifacts/* --draft \
+          gh release create "$TAG" artifacts/* --draft --target "$GITHUB_SHA" \
             --title "FT-991A Companion $PANEL_VERSION" \
             --notes "Installers for macOS (Apple Silicon and Intel) and Windows, and a program for Linux." \
             || gh release upload "$TAG" artifacts/* --clobber
