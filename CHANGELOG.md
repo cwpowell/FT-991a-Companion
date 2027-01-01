@@ -1,5 +1,10 @@
 # Changelog
 
+## Unreleased
+
+- **The CW button opened the CW window only if it was tapped very quickly.** It works with any click now, and also brings the
+  window back when it is minimized.
+
 ## 2.0.0
 
 The panel has moved to Qt 6, to look and work like K3panel: `ft991a-companion.py` replaces `ft991a-panel.py`.

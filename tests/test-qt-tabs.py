@@ -73,6 +73,18 @@ want = np.array([t for t, _d in engine.cw_morse_events("EA E", 20)[0]]) + 0.0025
 op.send_text("TTTTT"); [play() for _ in range(5)]; op.stop(); play(); say("Stop ends it", set(play()) == {0.0}); w.spot.click(); pump(0.2)
 w.audio.node = None; pump(0.3); say("the sound stops: Spot plays by itself", opened and w.spot.isChecked()); w.spot.click(); pump(0.3); w.audio.stop = real_stop
 
+from PyQt6.QtCore import Qt
+from PyQt6.QtTest import QTest
+def press(button, seconds):                                  # as a hand does it, while the panel refreshes itself
+    QTest.mousePress(button, Qt.MouseButton.LeftButton); pump(seconds); QTest.mouseRelease(button, Qt.MouseButton.LeftButton); pump(0.25)
+w.cw.hide(); pump(0.2); seen = []
+for seconds in (0.25, 0.25, 0.05, 0.4): press(w.cw_btn, seconds); seen.append((w.cw.isVisible(), w.cw_btn.isChecked()))
+say("the CW button opens and closes its window, with slow clicks too", seen == [(True, True), (False, False)] * 2, str(seen))
+w.cw.show(); w.cw.showMinimized(); pump(0.2); press(w.cw_btn, 0.2); say("and brings it back when it is minimized", w.cw.isVisible() and not w.cw.isMinimized())
+on = []
+for b in (w.spot, w.split, w.atu): b.clicked.connect(lambda *_: on.append(1)); press(b, 0.3); press(b, 0.3)
+say("the other buttons that follow the radio take slow clicks", len(on) == 6, str(len(on))); op.set_spot(False)
+
 print("--- 3. the Function tab")
 F = w.functions_tab; w.tabs.setCurrentIndex(w.tabs.indexOf(F.parent().parent())); c = F.controls
 say("the page is read", until(lambda: c["sql"].isEnabled())); F.pages.setCurrentIndex(2); say("another page at once", until(lambda: c["mic"].isEnabled(), 2))

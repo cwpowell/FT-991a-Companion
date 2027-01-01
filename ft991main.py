@@ -361,7 +361,7 @@ class MainWindow(QWidget):
         g.addWidget(self.agc, 1, 1)
         row = QHBoxLayout()
         self.split = self._button("Split", self._on_split, "Receive on VFO A, transmit on VFO B", check=True)
-        self.cw_btn = self._button("CW", self.toggle_cw, "Open or close the CW window")
+        self.cw_btn = self._button("CW", self.toggle_cw, "Open or close the CW window", check=True)
         self.spot = self._button("Spot", self._on_spot, "A tone at the radio's CW pitch, here and not on the air: tune until "
                                  "the signal you hear matches it. It is the SPOT of the CW window.", check=True)
         for x in (self.split, self.cw_btn, self.spot):
@@ -1359,11 +1359,11 @@ class MainWindow(QWidget):
     def _on_spot(self, on):
         self.tell(*self.cw.op.set_spot(on))
 
-    def toggle_cw(self):
-        if self.cw.isVisible():
+    def toggle_cw(self, _on=False):
+        if self.cw.isVisible() and not self.cw.isMinimized():
             self.cw.close()
         else:
-            self.cw.show()
+            self.cw.showNormal()                       # (out of the Dock too)
             self.cw.raise_()
             self.cw.activateWindow()
 
@@ -1404,7 +1404,9 @@ class MainWindow(QWidget):
                 self.audio_note.setText(self.audio.report()[1])
             elif not self.audio_wanted:
                 self.audio_note.setText("The audio is not running. Connect starts it with the radio.")
-        self.cw_btn.setDown(self.cw.isVisible())
+        # Not setDown(): that would let go of the button while the mouse is pressing it, and the click would be lost
+        if self.cw_btn.isChecked() != self.cw.isVisible():
+            self.cw_btn.setChecked(self.cw.isVisible())
         for b in (self.spot, self.cw.spot_btn):
             if b.isChecked() != self.cw.op.spot:
                 b.setChecked(self.cw.op.spot)
