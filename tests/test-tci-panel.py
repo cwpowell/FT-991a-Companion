@@ -41,8 +41,8 @@ def panel(radio=None, n=None):
 
 # 1. no audio running: refuses with a reason
 h = fp.TciHost(panel()); print("no audio -> reason given:       ", ok("not running" in h.tx_begin()))
-# 2. listen-only audio: refuses
-h = fp.TciHost(panel(n=node(rx_only=True))); print("listen-only -> reason given:    ", ok("listen-only" in h.tx_begin()))
+# 2. no microphone: a program can transmit all the same
+h = fp.TciHost(panel(n=node(rx_only=True))); print("no microphone: begins anyway:   ", ok(h.tx_begin() == ""))
 # 3. normal: takes over, flushes, pushes, releases
 n = node(); n.txq.put(b"stale"); h = fp.TciHost(panel(n=n))
 r = h.tx_begin(); print("begin ok, queue flushed, owned: ", ok(r == "" and n.ext_tx and h.tx_backlog() == 0))

@@ -91,6 +91,7 @@ from pathlib import Path
 from tkinter import messagebox, simpledialog, ttk
 
 # The engine: no user interface in these three files (they must stay beside this one).
+from ft991tci import RadioRef, TciHost
 from ft991audio import (NoiseCalibrator,
     sd, AUDIO_OK, AUDIO_ERR, _app_dirs, _bundled_opus, opuslib, HAVE_OPUS, OPUS_ERR, ENGINE_VERSION,
     OPUS_RATES, OPUS_FRAME_MS, OPUS_SIGNALS, LATENCY_CHOICES, pick_latency, DEFAULTS, make_args, check_args,
@@ -1730,108 +1731,6 @@ class FreqDisplay(tk.Frame):
         self._step(+1 if up else -1)
 
 
-class RadioRef:
-    """The panel's radio, looked up each time it is used: the panel makes a new radio object when
-    the connection type changes, and the TCI server must always talk to the current one."""
-
-    def __init__(self, panel):
-        self._panel = panel
-
-    def __getattr__(self, name):
-        return getattr(self._panel.radio, name)
-
-
-class TciHost:
-    """What ft991tci.py needs from the panel's audio engine and meters. Its methods run on the
-    TCI server's own threads, so nothing here touches Tk: it uses the audio Node and values that
-    the panel's own tick stores."""
-
-    def __init__(self, panel):
-        self.p = panel
-
-    def _node(self):
-        return self.p.audio_node
-
-    @property
-    def rate(self):
-        n = self._node()
-        return int(n.args.rate) if n is not None else 48000
-
-    @property
-    def frame(self):
-        n = self._node()
-        return int(n.bs) if n is not None else 480
-
-    def tx_begin(self):
-        n = self._node()
-        if n is None:
-            return ("the panel's audio is not running (start it on the Audio tab; a local sound card is "
-                    "not supported for TCI yet)")
-        if n.args.rx_only:
-            return "the panel's audio is listen-only, so it has no way to send audio to the radio"
-        n.tci_flush()
-        n.ext_tx = True                      # the microphone and the cable stop here
-        return ""
-
-    def tx_end(self):
-        n = self._node()
-        if n is not None:
-            n.ext_tx = False
-            n.tci_flush()
-
-    def _bw_family(self):
-        r = self.p.radio
-        s = r.snapshot()
-        known = r.can_bw and r.connected and s["bw_idx"] is not None and s["narrow"] is not None
-        return (bw_family(s["mode"], s["data_mode"]) if known else None), s
-
-    def bandwidth(self):
-        fam, s = self._bw_family()
-        return bw_hz(fam, s["narrow"], s["bw_idx"]) if fam else None
-
-    def set_bandwidth(self, hz):
-        """The nearest width that the radio has in this mode."""
-        fam, s = self._bw_family()
-        if fam is None:
-            return None
-        hz = min(bw_steps(fam), key=lambda w: abs(w - hz))
-        narrow, idx = bw_plan(fam, hz, bool(s["narrow"]))
-        self.p.radio.set_bandwidth(narrow, idx, narrow != bool(s["narrow"]))
-        self.p.logq.put(f"TCI: bandwidth -> {hz} Hz")
-        return hz
-
-    def tx_push(self, pcm):
-        n = self._node()
-        if n is not None and n.ext_tx:
-            n.txq.put(pcm)
-
-    def tx_backlog(self):
-        n = self._node()
-        return n.txq.qsize() if n is not None else 0
-
-    def tx_ok(self):
-        return self._node() is not None
-
-    def meters(self):
-        return self.p.tci_meter
-
-    def s_dbm(self):
-        return self.p.s_meter_dbm()
-
-    def operator_keying(self):
-        p = self.p
-        s = p.radio.snapshot()
-        if p.ptt_down or s.get("tuning") or p.tune_deadline or p.nr_cal.active:
-            return True
-        kb = getattr(getattr(p, "cw_window", None), "kb", None)
-        if kb is not None:
-            try:
-                return bool(kb.sender.recently(1.0) or kb.link.waiting)
-            except Exception:
-                pass
-        return False
-
-
 class Panel:
     def __init__(self, root, args):
         self.root = root
@@ -2523,12 +2422,7 @@ class Panel:
             self.tci_on.set(False)
             self.tci_status.set("The port must be a number from 1024 to 65535.")
             return
-        try:
-            import ft991tci
-        except ImportError as exc:
-            self.tci_on.set(False)
-            self.tci_status.set(f"TCI is not available: ft991tci.py is missing ({exc}).")
-            return
+        import ft991tci
         if not HAVE_NUMPY:
             self.tci_on.set(False)
             self.tci_status.set("TCI needs numpy (pip install numpy).")

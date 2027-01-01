@@ -23,7 +23,7 @@ The screenshots were taken against the simulated radio in this repository.
 ## The Qt 6 version (being built)
 
 `ft991a-companion.py` will replace `ft991a-panel.py`, in the style of K3panel. So far it has the Radio, Audio,
-Knobs (ShuttleXpress, PowerMate) and Server tabs and the CW window. Try it with `pip install PyQt6 hidapi` and `python3 ft991a-companion.py`. Its settings are copied from the panel's the
+Knobs (ShuttleXpress, PowerMate), Bridge (TCI) and Server tabs and the CW window. Try it with `pip install PyQt6 hidapi` and `python3 ft991a-companion.py`. Its settings are copied from the panel's the
 first time and then kept apart, in `~/.ft991a-companion.json`. Use one of the two programs at a time.
 
 ## What the panel does

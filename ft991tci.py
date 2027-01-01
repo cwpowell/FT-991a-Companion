@@ -50,7 +50,12 @@ import struct
 import threading
 import time
 
-import numpy as np
+try:
+    import numpy as np
+except ImportError:                          # the panel says so, and doesn't start the server
+    np = None
+
+from ft991cat import band_of, bw_family, bw_hz, bw_plan, bw_steps
 
 RX_AUDIO, TX_AUDIO, TX_CHRONO = 1, 2, 3
 FLOAT32, INT16 = 3, 0
@@ -159,6 +164,7 @@ class TciBridge:
         self._tx = None                      # the client transmitting
         self._power = None                   # RF power asked for, not yet sent
         self._power_next = 0.0
+        self._mode_sent = (None, 0.0)        # the mode last sent to the radio, and how long to go by it
         self.rx_sent = 0.0                   # when receive audio last went out
         self._tx_audio = False               # ...with its own audio
         self._was_connected = None
@@ -187,6 +193,10 @@ class TciBridge:
         self.running = False
         self._end_tx('server stopped')
         if self._srv:
+            try:                             # wakes the thread that waits for programs, or the port stays taken
+                self._srv.shutdown(socket.SHUT_RDWR)
+            except OSError:
+                pass
             self._srv.close()
             self._srv = None
         with self._lock:
@@ -349,8 +359,23 @@ class TciBridge:
         v = s.get('freq_b' if which == 'B' else 'freq')
         return int(v) if v else 0
 
+    def _mode(self):
+        """The radio's mode, or the one just sent to it, which it may not have reported yet."""
+        ham, until = self._mode_sent
+        return ham if time.monotonic() < until else self.radio.snapshot().get('mode')
+
+    def _set_mode(self, ham):
+        self._mode_sent = (ham, time.monotonic() + 2.0)
+        self.radio.set_mode(ham)
+
+    def _ready(self):
+        """Is there a radio, and is it known where it is? Until then programs are told that it is stopped."""
+        return bool(self.radio.connected and self.radio.snapshot().get('freq'))
+
     def _states(self):
         s = self.radio.snapshot()
+        if not s.get('freq'):
+            return []                        # nothing is known yet: don't make it up
         a = int(s.get('freq') or 0)
         b = int(s.get('freq_b') or 0) or a
         md = HAM_TO_TCI.get(s.get('mode') or '', 'usb')
@@ -377,7 +402,7 @@ class TciBridge:
                   f'audio_samplerate:{c.rate};', 'rx_enable:0,true;', 'tune:0,false;'):
             c.text(s)
         self._tell(c)
-        c.text('start;' if self.radio.connected else 'stop;')
+        c.text('start;' if self._ready() else 'stop;')
         c.text('ready;')
 
     def _tell(self, c):
@@ -435,7 +460,10 @@ class TciBridge:
                         change = hz != cur
                         if change:           # go_to also changes the radio's band
                             if which == 'A' and hasattr(radio, 'go_to'):
+                                mode, was = self._mode(), band_of(cur)
                                 radio.go_to(hz)
+                                if mode and band_of(hz) not in (None, was):
+                                    self._set_mode(mode)     # the band brought back its own last mode
                             else:
                                 radio.set_freq(which, hz)
                         self._answer(c, key, hz, asked=change)
@@ -445,10 +473,13 @@ class TciBridge:
                 if int(args[0]) != 0:
                     return
                 ham = TCI_TO_HAM.get(args[1].lower()) if len(args) > 1 else None
-                now = radio.snapshot().get('mode')
+                now = self._mode()
+                if len(args) > 1 and args[1].lower() in ('cw', 'am', 'nfm') \
+                        and HAM_TO_TCI.get(now or '') == args[1].lower():
+                    ham = now                # it is in one already: CW-L stays CW-L, FM-N stays FM-N
                 if ham and radio.connected:
                     if ham != now:
-                        radio.set_mode(ham)
+                        self._set_mode(ham)
                     self._answer(c, 'modulation:0', args[1].lower(), asked=ham != now)
                 else:
                     self._answer(c, 'modulation:0', HAM_TO_TCI.get(now or '', 'usb'))
@@ -497,7 +528,7 @@ class TciBridge:
             elif name == 'tune':
                 c.text('tune:0,false;')      # programs tune with a tone and trx
             elif name in ('start', 'stop'):  # never turns the radio on or off
-                c.text('start;' if radio.connected else 'stop;')
+                c.text('start;' if self._ready() else 'stop;')
 
     # ---------- receive audio ----------
     def rx_audio(self, pcm, rate, samples):
@@ -592,7 +623,9 @@ class TciBridge:
             self.host.tx_end()               # the microphone path comes back, and the queue is emptied
         self._reset_tx()
         # and once more shortly, to be sure, as the panel's own PTT does
-        threading.Timer(0.2, lambda: self._tx is None and self.radio.set_ptt(False)).start()
+        # (but not if the operator is keying by then, or it would cut that off)
+        threading.Timer(0.2, lambda: None if self._tx or self.host.operator_keying()
+                        else self.radio.set_ptt(False)).start()
         if why:
             self.log(f'TCI: transmit stopped, {why}')
 
@@ -658,12 +691,12 @@ class TciBridge:
                             self.radio.set_power(watts)
                 if now >= next_tell:
                     next_tell = now + 0.05
-                    connected = bool(self.radio.connected)
+                    connected = self._ready()
                     with self._lock:
                         for cl in self._clients:
+                            self._tell(cl)
                             if self._was_connected not in (None, connected):
                                 cl.text('start;' if connected else 'stop;')
-                            self._tell(cl)
                         self._was_connected = connected
             except Exception as e:
                 self.log(f'TCI error (continuing): {e!r}')
@@ -682,3 +715,104 @@ class TciBridge:
             self._tx_asked.append((self.frame, now))
             have += self.frame
             c.frame(2, self._header(c.rate, 2 * self.frame * c.rate // self.link_rate, TX_CHRONO))
+
+
+class RadioRef:
+    """The panel's radio, looked up each time it is used: the panel makes a new radio object when
+    the connection type changes, and the TCI server must always talk to the current one."""
+
+    def __init__(self, panel):
+        self._panel = panel
+
+    def __getattr__(self, name):
+        return getattr(self._panel.radio, name)
+
+
+class TciHost:
+    """What ft991tci.py needs from the panel's audio engine and meters. Its methods run on the
+    TCI server's own threads, so nothing here touches Tk: it uses the audio Node and values that
+    the panel's own tick stores. The panel (p) has: audio_node, radio, tci_meter, s_meter_dbm(), logq, ptt_down,
+    tune_deadline, nr_cal and cw_window. A microphone is not needed: the audio is the program's."""
+
+    def __init__(self, panel):
+        self.p = panel
+
+    def _node(self):
+        return self.p.audio_node
+
+    @property
+    def rate(self):
+        n = self._node()
+        return int(n.args.rate) if n is not None else 48000
+
+    @property
+    def frame(self):
+        n = self._node()
+        return int(n.bs) if n is not None else 480
+
+    def tx_begin(self):
+        n = self._node()
+        if n is None:
+            return ("the panel's audio is not running (start it on the Audio tab; a local sound card is "
+                    "not supported for TCI yet)")
+        n.tci_flush()
+        n.ext_tx = True                      # the microphone and the cable stop here
+        return ""
+
+    def tx_end(self):
+        n = self._node()
+        if n is not None:
+            n.ext_tx = False
+            n.tci_flush()
+
+    def _bw_family(self):
+        r = self.p.radio
+        s = r.snapshot()
+        known = r.can_bw and r.connected and s["bw_idx"] is not None and s["narrow"] is not None
+        return (bw_family(s["mode"], s["data_mode"]) if known else None), s
+
+    def bandwidth(self):
+        fam, s = self._bw_family()
+        return bw_hz(fam, s["narrow"], s["bw_idx"]) if fam else None
+
+    def set_bandwidth(self, hz):
+        """The nearest width that the radio has in this mode."""
+        fam, s = self._bw_family()
+        if fam is None:
+            return None
+        hz = min(bw_steps(fam), key=lambda w: abs(w - hz))
+        narrow, idx = bw_plan(fam, hz, bool(s["narrow"]))
+        self.p.radio.set_bandwidth(narrow, idx, narrow != bool(s["narrow"]))
+        self.p.logq.put(f"TCI: bandwidth -> {hz} Hz")
+        return hz
+
+    def tx_push(self, pcm):
+        n = self._node()
+        if n is not None and n.ext_tx:
+            n.txq.put(pcm)
+
+    def tx_backlog(self):
+        n = self._node()
+        return n.txq.qsize() if n is not None else 0
+
+    def tx_ok(self):
+        return self._node() is not None
+
+    def meters(self):
+        return self.p.tci_meter
+
+    def s_dbm(self):
+        return self.p.s_meter_dbm()
+
+    def operator_keying(self):
+        p = self.p
+        s = p.radio.snapshot()
+        if p.ptt_down or s.get("tuning") or p.tune_deadline or p.nr_cal.active:
+            return True
+        kb = getattr(getattr(p, "cw_window", None), "kb", None)
+        if kb is not None:
+            try:
+                return bool(kb.sender.recently(1.0) or kb.link.waiting)
+            except Exception:
+                pass
+        return False

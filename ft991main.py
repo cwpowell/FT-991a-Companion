@@ -22,6 +22,7 @@ import json
 import os
 import queue
 import time
+import types
 from pathlib import Path
 
 from PyQt6.QtCore import Qt, QTimer
@@ -35,6 +36,7 @@ from ft991cat import (BACKENDS, BAND_BY_NAME, BANDS, FREQ_MAX, FREQ_MIN, LABEL_O
                       bw_plan, bw_steps, parse_frequency)
 from ft991cwwin import CwWindow
 from ft991link import AudioLink, audio_whole, filter_group, play_test_tone
+from ft991tci import RadioRef, TciBridge, TciHost
 from ft991knobs import PowerMate, ShuttleXpress
 from ft991widgets import FrequencyDisplay, MeterBar, RadioFunctions, WheelGuard, WheelLabel
 
@@ -44,6 +46,7 @@ STALE_AFTER = 3.0                 # seconds without a reply before what is shown
 PTT_LIMIT = 120.0                 # seconds: PTT lets go by itself
 TUNE_LIMIT = 25.0                 # seconds before a tuning cycle that is stuck is stopped
 ALC_SCALE = 2.0                   # the radio's own ALC meter is at mid-scale when CAT says a quarter
+TCI_PORT = 40003                  # K4-Companion uses 40001 and K3panel 40002
 NR_HOLD = 1.5                     # seconds after transmitting before SSNR follows the noise again
 # What a knob can adjust, as in K3panel
 KNOB_FUNCTIONS = (("VFO A", "vfoa"), ("VFO B", "vfob"), ("CW speed", "wpm"), ("RIT", "rit"), ("XIT", "xit"),
@@ -121,6 +124,32 @@ class NoiseHost:
         self.w.nr_mode = self.w.radio.snapshot()["mode"]
 
 
+class TciView:
+    """What the TCI server (ft991tci.TciHost) sees of the main window. It asks from its own threads: nothing here is Qt."""
+
+    def __init__(self, window):
+        self.w = window
+        self.logq = types.SimpleNamespace(put=window.log)
+
+    audio_node = property(lambda self: self.w.audio.node)
+    radio = property(lambda self: self.w.radio)
+    tci_meter = property(lambda self: self.w.tci_meter)
+    ptt_down = property(lambda self: bool(self.w.ptt_until))
+    tune_deadline = property(lambda self: self.w.tune_until)
+    nr_cal = property(lambda self: self.w.nr_cal)
+    cw_window = property(lambda self: types.SimpleNamespace(kb=self.w.cw.op))
+
+    def s_meter_dbm(self):
+        """The S meter in dBm: S9 is -73 dBm."""
+        s, radio = self.w.radio.snapshot(), self.w.radio
+        if radio.units != "raw":
+            return -127 if s["s_db"] is None else -73 + s["s_db"]
+        raw, s9 = s["s_raw"], self.w.s9()
+        if raw is None:
+            return -127
+        return -73 - 6 * (9 - 9.0 * raw / s9) if raw <= s9 else -73 + 60.0 * (raw - s9) / (255 - s9)
+
+
 class MainWindow(QWidget):
     def __init__(self, title, args):
         super().__init__()
@@ -146,6 +175,9 @@ class MainWindow(QWidget):
         self.sent = {}                                     # VFO -> the frequency last sent to it
         self.clar_hz = 0                                   # the RIT and XIT offset that is shown
         self.sending = False                               # a timer is running that will send what is in to_send
+        self.tci, self.tci_meter = None, (0.0, 1.0)        # the TCI server while it is on; (watts, SWR) for it
+        self.tci_host = TciHost(TciView(self))
+        self.audio.tap = self._tci_audio
         self.shuttle, self.powermate = ShuttleXpress(), PowerMate()
         self.ring, self.ring_ticks = 0, 0
         self.pm_down_at, self.pm_moved, self.pm_fine = 0.0, False, False
@@ -157,6 +189,7 @@ class MainWindow(QWidget):
         self.tabs.addTab(self._radio_tab(), "Radio")
         self.tabs.addTab(self._audio_tab(), "Audio")
         self.tabs.addTab(self._knobs_tab(), "Knobs")
+        self.tabs.addTab(self._bridge_tab(), "Bridge")
         self.server_tab = self._server_tab(args)
         self.tabs.addTab(self.server_tab, "Server")
         lay.addWidget(self.tabs)
@@ -190,6 +223,7 @@ class MainWindow(QWidget):
         self.timer.start(100)
         if self.cfg.get("cw_open"):
             self.cw.show()
+        self.tci_on.setChecked(bool(self.cfg.get("tci_on", False)))      # (starts it)
         if args.host or self.address and self.auto.isChecked():
             QTimer.singleShot(200, self.toggle_connect)
 
@@ -413,6 +447,7 @@ class MainWindow(QWidget):
         """Why the radio may not be changed now, or None."""
         s = self.radio.snapshot()
         return ("not connected to the radio" if not self.radio.connected else
+                "a TCI program is transmitting" if self.tci_transmitting() else
                 "the radio is transmitting" if s["ptt"] or self.ptt_until else
                 "the antenna tuner is tuning" if self.tune_until or s["tuning"] else
                 "the noise is being measured on another frequency (Cancel stops it)" if self.nr_cal.active else None)
@@ -625,6 +660,10 @@ class MainWindow(QWidget):
     def _on_ptt(self, on):
         if not on:
             return self.ptt_off()
+        if self.tci_transmitting():                        # PTT is also the stop button
+            self.ptt.setChecked(False)
+            self.tci.abort("the operator pressed PTT")
+            return None
         s = self.radio.snapshot()
         why = ("not connected to the radio" if not self.radio.connected else
                "the antenna tuner is tuning" if self.tune_until or s["tuning"] else
@@ -654,8 +693,111 @@ class MainWindow(QWidget):
         self.log("PTT off" + why)
 
     def _set_busy(self):
-        self.busy = ("PTT is on" if self.ptt_until else "the antenna tuner is tuning" if self.tune_until else
+        self.busy = ("PTT is on" if self.ptt_until else "a TCI program is transmitting" if self.tci_transmitting() else
+                     "the antenna tuner is tuning" if self.tune_until else
                      "the noise is being measured on another frequency" if self.nr_cal.active else None)
+
+    # ---- the Bridge tab: TCI, for WSJT-Z, Subspace, FreeDV and others on this computer ------------------------------
+    def _bridge_tab(self):
+        w = QWidget()
+        lay = QVBoxLayout(w)
+        box = QGroupBox("TCI server (WSJT-Z, Subspace, FreeDV)")
+        g = QGridLayout(box)
+        g.setColumnStretch(1, 1)
+        self.tci_on, self.tci_port = QCheckBox("Enable TCI on port"), QSpinBox()
+        self.tci_on.setToolTip("Control, receive audio and transmit audio over one connection, with no serial ports or "
+                               "virtual cables.\nOnly programs on this computer can connect.")
+        self.tci_port.setRange(1024, 65535)
+        self.tci_port.setValue(audio_whole(self.cfg.get("tci_port"), TCI_PORT, 1024, 65535))
+        self.tci_port.setToolTip("40003 is what the other programs expect here. K3panel uses 40002, K4-Companion 40001.")
+        self.tci_level_lbl = QLabel()
+        self.tci_level = self._slider(1, 100, audio_whole(self.cfg.get("tci_level"), 50, 1, 100), self._on_tci_level,
+                                      "The transmit audio level. Turn it up until ALC just starts to move, then back a little.")
+        self.tci_level.sliderReleased.connect(self.save_cfg)
+        self.tci_note = self._note("Off.")
+        self.tci_on.toggled.connect(self._on_tci)
+        g.addWidget(self.tci_on, 0, 0)
+        g.addWidget(self.tci_port, 0, 1, Qt.AlignmentFlag.AlignLeft)
+        g.addWidget(QLabel("TX level"), 1, 0)
+        g.addWidget(self.tci_level, 1, 1)
+        g.addWidget(self.tci_level_lbl, 1, 2)
+        g.addWidget(self.tci_note, 2, 0, 1, 3)
+        lay.addWidget(box)
+        box = QGroupBox("In the program")
+        g = QVBoxLayout(box)
+        g.addWidget(self._note(
+            "WSJT-Z: Rig = TCI Client RX1, TCI Server = 127.0.0.1:40003, PTT = CAT, Mode = Data/Pkt, and Use TCI Audio "
+            "on the Audio tab.\n\n"
+            "Subspace: Settings, TCI, Use TCI instead of Hamlib, and the Yaesu FT-991A.\n\n"
+            "FreeDV: Settings, Radio, Network Radio, and the Yaesu FT-991A (TCI).\n\n"
+            "The programs hear the radio before SSNR, the receive filter and Vol, so those can be set as you like. PTT on "
+            "the Radio tab, or the space bar, stops a program that is transmitting."))
+        lay.addWidget(box)
+        lay.addStretch(1)
+        self._on_tci_level(self.tci_level.value())
+        return w
+
+    def tci_transmitting(self):
+        return self.tci is not None and self.tci.transmitting()
+
+    def _tci_audio(self, frame, node):
+        """From the audio's own thread: every frame from the radio, before the noise reduction, the filter and Vol."""
+        tci = self.tci
+        if tci is not None and node is self.audio.node:
+            tci.rx_audio(frame, int(node.args.rate), int(node.bs))
+
+    def _on_tci_level(self, v):
+        self.tci_level_lbl.setText(f"{v}%")
+        self.cfg["tci_level"] = v
+        if self.tci is not None:
+            self.tci.level = v / 100.0
+
+    def _on_tci(self, on):
+        if on and self.tci is None:
+            port = self.tci_port.value()
+            tci = TciBridge(RadioRef(self), self.tci_host, log=self.log)
+            tci.level = self.tci_level.value() / 100.0
+            try:
+                if not HAVE_NUMPY:
+                    raise OSError("it needs numpy: python3 -m pip install numpy")
+                tci.start(port)
+            except OSError as exc:
+                self.tci_on.blockSignals(True)
+                self.tci_on.setChecked(False)
+                self.tci_on.blockSignals(False)
+                self.tci_note.setText(f"Could not start on port {port}: {exc}. Is ft991a-panel.py or another copy open?")
+                self.log(f"TCI: could not start on port {port}: {exc}")
+                return                                     # (it is tried again the next time the program starts)
+            self.tci = tci
+            self.log(f"TCI: listening on 127.0.0.1:{port}")
+        elif not on and self.tci is not None:
+            tci, self.tci = self.tci, None
+            tci.stop()
+            self.log("TCI: stopped")
+            self.tci_note.setText("Off.")
+        self.tci_port.setEnabled(not on)
+        self.cfg.update(tci_on=on, tci_port=str(self.tci_port.value()))
+        self.save_cfg()
+        self._show_tci()
+
+    def _show_tci(self):
+        """About once a second."""
+        tci = self.tci
+        if tci is None:
+            return
+        n = tci.client_count()
+        if tci.transmitting():
+            text = "Transmitting for the program."
+        elif not n:
+            text = "Listening. No program is connected."
+        else:
+            sound = {"": "it has not asked for audio.", "ok": "receive audio is flowing.",
+                     "none": "it asks for audio, but none comes: is the audio running?"}[tci.audio_state()]
+            text = f"{n} program{'s' if n > 1 else ''} connected; {sound}"
+        if n and not self.radio.connected:
+            text += " The radio is not connected."
+        if text != self.tci_note.text():
+            self.tci_note.setText(text)
 
     # ---- SSNR: the noise reduction on this computer ---------------------------------------------------------------
     def _on_ssnr(self, on):
@@ -999,6 +1141,8 @@ class MainWindow(QWidget):
 
     def _stop_audio(self, why):
         self.ptt_off(f" ({why})")
+        if self.tci is not None:
+            self.tci.abort(why)
         self.nr_cal.abort(why)                             # it goes back to your frequency first
         self.audio.stop()
 
@@ -1137,6 +1281,8 @@ class MainWindow(QWidget):
         """The radio and its sound together."""
         if self.radio.thread is not None:
             self.ptt_off(" (disconnecting)")
+            if self.tci is not None:
+                self.tci.abort("the panel disconnected")
             self.nr_cal.abort("disconnecting")
             self.cw.op.stop()                              # nothing may go on being sent unseen
             self.cw.op.disconnect_key("the radio is not connected")
@@ -1208,6 +1354,7 @@ class MainWindow(QWidget):
         self.audio_btn.setText("Stop audio" if self.audio.running else "Start audio")
         if now >= self.next_report:
             self.next_report = now + 1.0
+            self._show_tci()
             if self.audio.running:
                 self.audio_note.setText(self.audio.report()[1])
             elif not self.audio_wanted:
@@ -1276,6 +1423,7 @@ class MainWindow(QWidget):
                 w.setChecked(value)
         self.atu.setEnabled(live and s["tuner"] is not None and not s["tuning"])
         self.atu.setText("ATU in line" if self.atu.isChecked() else "ATU bypassed")
+        self.ptt.setText("Stop TCI" if self.tci_transmitting() else "PTT")
         self.tune_btn.setText("Stop tuning" if self.tune_until or s["tuning"] else "ATU Tune")
         tx_hz = (s["freq_b"] if split else s["freq"]) or 0
         most = 50 if tx_hz > 100_000_000 else 100
@@ -1285,6 +1433,10 @@ class MainWindow(QWidget):
             self.power.setValue(s["power_w"])
         for w in (self.on_btn, self.off_btn):
             w.setEnabled(raw and radio.connected)
+
+    def s9(self):
+        """The S meter's raw reading at S9."""
+        return audio_whole(self.cfg.get("s9_raw"), S9_RAW, 1, 254)
 
     def _peak(self, key, value, now, keying):
         """While CW is keyed the readings come and go with the elements: hold the highest for a moment."""
@@ -1308,7 +1460,7 @@ class MainWindow(QWidget):
         keying = now < self.live_until
         if live and not s["ptt"] and (s["s_raw"] if raw else s["s_db"]) is not None:
             if raw:
-                value, s9 = s["s_raw"], max(1, audio_whole(self.cfg.get("s9_raw"), S9_RAW, 1, 254))
+                value, s9 = s["s_raw"], self.s9()
                 over = 60.0 * (value - s9) / (255 - s9)
                 text = f"{9 * value / s9:.0f}" if value <= s9 else f"9+{over:.0f} dB"
                 m["s"].show_value(value / 255, text, MeterBar.BLUE if value <= s9 else MeterBar.AMBER)
@@ -1321,6 +1473,7 @@ class MainWindow(QWidget):
         if not (live and (s["ptt"] or keying)):
             for key in ("po", "swr", "alc"):
                 m[key].idle()
+            self.tci_meter = (0.0, 1.0)
             return
         ends = "_raw" if raw else ""
         po = self._peak("po", (s["po_raw"] if raw else s["po_w"]) or 0, now, keying)
@@ -1339,6 +1492,7 @@ class MainWindow(QWidget):
         else:
             m["swr"].show_value((ratio - 1) / 4, f"{ratio:.1f}", MeterBar.RED if ratio >= 3 else
                                 MeterBar.AMBER if ratio >= 2 else MeterBar.GREEN)
+        self.tci_meter = (watts or 0.0, ratio or 1.0)
         alc = min(1.0, ALC_SCALE * ((s["alc_raw"] or 0) / 255 if raw else s["alc"] or 0.0))
         alc = self._peak("alc", alc, now, keying)
         m["alc"].show_value(alc, f"{100 * alc:.0f}%", MeterBar.RED if alc > 0.5 else MeterBar.AMBER if alc > 0.25
@@ -1353,6 +1507,8 @@ class MainWindow(QWidget):
             self.powermate.stop()
             self.ring_timer.stop()
             self.ptt_off(" (closing)")
+            if self.tci is not None:
+                self.tci.stop()                            # (it unkeys for a program that is transmitting)
             self.cw.shutdown()
             self.cw.close()
             self._let_go()

@@ -47,6 +47,7 @@ class AudioLink:
     def __init__(self, settings, log):
         self.cfg, self.log = settings, lambda text: log("Audio: " + text)
         self.node, self.rx_filter = None, None
+        self.tap = None                                  # gets what the radio sends, as it came: tap(frame or None, node)
         self.ssnr = None                                 # kept when the audio stops, with the noise that it learned
         self.mic_live, self.has_mic = False, False
         self.linked = False
@@ -155,6 +156,7 @@ class AudioLink:
             self.ssnr.muted, self.ssnr.capture = False, None
             self.set_ssnr()
             node.nr = self.ssnr
+        node.raw_tap = lambda frame, n=node: self.tap(frame, n) if self.tap else None
         self.node = node
         return True, f"{host}:{args.port}, " + ("microphone muted until PTT" if self.has_mic else "listening only")
 

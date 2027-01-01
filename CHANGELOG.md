@@ -8,8 +8,8 @@ use until everything has moved.
 - **New: `ft991a-companion.py`, laid out as K3panel** (`ft991main.py`). The Radio tab has both VFOs, mode, bandwidth,
   band, AGC, split, the meters, PTT, the antenna tuner, power, and the radio's preamp, attenuator, noise blanker, DNR
   and notch. The Audio tab has the sound devices, the bridge and the receive filter. Connect starts the radio and its
-  sound together. It needs PyQt6. Not there yet: TCI, the Function and Menu tabs, and a
-  local sound card. New tests: `tests/test-qt-main.py`, `tests/test-qt-cw.py`.
+  sound together. It needs PyQt6. Not there yet: logging, the Function and Menu tabs,
+  and a local sound card. New tests: `tests/test-qt-main.py`, `tests/test-qt-cw.py`.
 - **K3panel's CW window** (`ft991cwwin.py`): a grid of macros in named profiles, F1 to F12, serial numbers with cut
   numbers, and CW, Edit and Settings tabs. The keying is the same as before, through cwdaemon or `keying-daemon.py`.
   There is no Arm: the key or paddles that you choose connect by themselves, also when they are plugged in later.
@@ -20,6 +20,16 @@ use until everything has moved.
 - **RIT and XIT**, by the radio's clarifier. They need the Raw CAT connection.
 - **SSNR**, the panel's noise reduction, with its level and Calibrate, on the Radio tab. What it learned is kept when the
   audio restarts, and it says when the mode has changed since.
+- **The TCI server**, on a Bridge tab, as in K3panel, for WSJT-Z, Subspace, FreeDV and other programs. It is the one of
+  `ft991a-panel.py`, on the same port, 40003. New test: `tests/test-qt-tci.py`.
+- **TCI, in both programs:**
+  - **A band change from a program keeps the mode.** The radio brings back the mode last used on that band, and a program
+    that then asked for the data mode it had been in was not obeyed, which left the radio in plain USB or LSB.
+  - A program can transmit when no microphone is chosen.
+  - A program that connects before the radio has answered is told that it is not ready, and not that it is on 0 Hz.
+  - A program that asks for CW leaves CW-L as it is, and likewise AM-N, FM-N and C4FM.
+  - PTT, Tune or CW that starts right after a program stops transmitting is not cut off.
+  - Turning the server off frees its port at once.
 - **Fixed, in both programs: cancelling a noise calibration right after it had retuned could leave the radio on the other
   frequency**, and a calibration started at once after another could return to the wrong one.
 - **Fixed, in both programs: with direct audio, turning the volume up spoiled the noise profile.** The noise reduction now
