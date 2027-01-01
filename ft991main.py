@@ -222,6 +222,7 @@ class MainWindow(QWidget):
         space.activated.connect(self._space)
         self.address = self.host_edit.text().strip()
         self.cw = CwWindow(self)
+        self.audio.mix = self.cw.op.sidetone.mix_spot
         self._fill_devices()
         self.timer = QTimer(self)
         self.timer.timeout.connect(self.refresh)

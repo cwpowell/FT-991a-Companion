@@ -58,6 +58,17 @@ op = w.cw.op; op._start_tone = lambda again=False: True
 w.spot.click(); pump(0.3); say("Spot, and the CW window's shows it", op.spot and w.spot.isChecked() and w.cw.spot_btn.isChecked()); w.cw.spot_btn.click(); pump(0.3); say("either one stops it", not op.spot and not w.spot.isChecked())
 op._start_tone = lambda again=False: False; w.spot.click(); pump(0.3); say("no sound output: it says so, and is not on", not w.spot.isChecked() and logged("Not done"))
 
+import numpy as np
+n = object.__new__(engine.Node); n.__dict__.update(raw_tap=None, nr=None, rxf=None, out_gain=1.0, out_ch=2, out_peak=0, in_peak=0, txq=[], tap=None, dump_p=None, silence=bytes(960), silence_out=bytes(1920)); heard = []; n.tap = heard.append
+frames = [np.full(480, 1000, np.int16).tobytes(), None]; n.jb = types.SimpleNamespace(pop=lambda: frames[0]); n.mix = lambda f: w.audio.mix(f, 48000)
+def play():
+    out = bytearray(1920); n.out_cb(out, 480, None, None); return np.frombuffer(bytes(out), np.int16)[::2].astype(float)
+w.audio.node = n; w.audio.stop, real_stop = (lambda *a, **k: None), w.audio.stop; opened = []; op._start_tone = lambda again=False: opened.append(1) or True
+say("without Spot the sound is as it came", set(play()) == {1000.0}); w.spot.click(); pump(0.3); y = np.concatenate([play() for _ in range(100)]); y = y[4800:] - 1000
+hz = np.abs(np.fft.rfft(y * np.hanning(len(y)))).argmax() * 48000 / len(y); say("Spot is mixed into the radio's sound, and opens no stream", w.spot.isChecked() and not opened and abs(hz - op.pitch) < 5, f"{hz} {op.pitch} {opened}")
+say("it has no steps in it", np.abs(np.diff(y)).max() < 1.1 * np.abs(y).max() * 2 * np.pi * op.pitch / 48000 + 2); say("the meters and taps do not get it", set(np.frombuffer(heard[-1], np.int16)) == {1000}); frames[0] = None; say("it goes on when the radio's sound has gaps", np.abs(play()).max() > 100)
+w.audio.node = None; pump(0.3); say("the sound stops: Spot plays by itself", opened and w.spot.isChecked()); w.spot.click(); pump(0.3); w.audio.stop = real_stop
+
 print("--- 3. the Function tab")
 F = w.functions_tab; w.tabs.setCurrentIndex(w.tabs.indexOf(F.parent().parent())); c = F.controls
 say("the page is read", until(lambda: c["sql"].isEnabled())); F.pages.setCurrentIndex(2); say("another page at once", until(lambda: c["mic"].isEnabled(), 2))

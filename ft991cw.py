@@ -367,6 +367,8 @@ class Sidetone:
         self.spot = False                     # SPOT: the tone is held on, to tune a signal to its pitch
         self._phase, self._level, self.rate = 0.0, 0.0, 48000
         self.device = None                    # the sound output; None is the system's default
+        self.mixed = lambda: False            # True while SPOT goes into the radio's sound (mix_spot), not out by itself
+        self._mix_phase, self._mix_level = 0.0, 0.0
 
     def start(self):
         if self.stream is not None:
@@ -382,7 +384,7 @@ class Sidetone:
         self._np = np
 
         def callback(outdata, frames, _time, _status):
-            target = 1.0 if (self.on or self.spot) else 0.0
+            target = 1.0 if (self.on or self.spot and not self.mixed()) else 0.0
             ramp = np.linspace(self._level, target, frames, dtype=np.float32)
             phase = self._phase + (2 * np.pi * self.pitch / self.rate) * np.arange(frames)
             outdata[:, 0] = (np.sin(phase) * ramp * self.volume).astype(np.float32)
@@ -390,7 +392,13 @@ class Sidetone:
             self._level = target
 
         try:
-            self.stream = sd.OutputStream(device=self.device, samplerate=self.rate, channels=1, dtype="float32", latency="low",
+            # On a Mac every stream sets the buffer of the whole sound device, for the radio's sound too, and it stays so.
+            # "low" is 64 samples: 1.3 ms, in which Python cannot always be ready, and the radio's sound ticks. So 256.
+            latency = "low"
+            if sys.platform == "darwin":
+                info = sd.query_devices(self.device, "output") if self.device is not None else sd.query_devices(kind="output")
+                latency = float(info["default_low_output_latency"]) + (256 - 64) / self.rate
+            self.stream = sd.OutputStream(device=self.device, samplerate=self.rate, channels=1, dtype="float32", latency=latency,
                                           callback=callback)
             self.stream.start()
         except Exception as exc:
@@ -403,6 +411,20 @@ class Sidetone:
 
     def set_spot(self, on):
         self.spot = bool(on)
+
+    def mix_spot(self, frame, rate):
+        """SPOT added to a frame (16-bit, mono) of the radio's sound, which needs no stream of its own. Called by the
+        sound's own thread."""
+        target = 1.0 if self.spot else 0.0
+        if target == self._mix_level == 0.0:
+            return frame
+        import numpy as np
+        x = np.frombuffer(frame, dtype=np.int16)
+        step = 2 * np.pi * self.pitch / rate
+        phase = self._mix_phase + step * np.arange(len(x))
+        tone = np.sin(phase) * np.linspace(self._mix_level, target, len(x)) * self.volume * 32767
+        self._mix_phase, self._mix_level = float((self._mix_phase + step * len(x)) % (2 * np.pi)), target
+        return np.clip(x + tone, -32768, 32767).astype(np.int16).tobytes()
 
     def set_volume_percent(self, percent):
         """0 to 100 on the volume slider: the square of it, so that the lower half is as useful as the upper."""

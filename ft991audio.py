@@ -435,6 +435,7 @@ class Node:
         self.in_peak = 0   # peak-hold levels; a GUI may reset these to 0
         self.out_peak = 0
         self.tap = None    # panel addition: a function that also receives every played frame
+        self.mix = None       # panel addition (SPOT): a function that adds to what is played, and nowhere else
         self.raw_tap = None   # panel addition (TCI): gets every frame from the jitter buffer, or None for a missing one
         self.ext_tx = False   # panel addition (TCI): another source sends the transmit audio, so the microphone is ignored
         self.nr = None     # panel addition: noise reduction for the direct playback path
@@ -577,8 +578,13 @@ class Node:
                 raw(f)
             except Exception:
                 pass
+        mix = self.mix
         if f is None:
-            outdata[:] = self.silence_out
+            if mix is None:
+                outdata[:] = self.silence_out
+            else:
+                f2 = mix(self.silence)
+                outdata[:] = _dup_stereo(f2) if self.out_ch == 2 else f2
         else:
             if self.nr is not None:                # before the volume, or moving it would spoil the noise profile
                 f = self.nr.process(f)
@@ -586,7 +592,8 @@ class Node:
                 f = self.rxf.process(f)
             if self.out_gain != 1.0:
                 f = _apply_gain(f, self.out_gain)
-            outdata[:] = _dup_stereo(f) if self.out_ch == 2 else f
+            f2 = f if mix is None else mix(f)
+            outdata[:] = _dup_stereo(f2) if self.out_ch == 2 else f2
             p = _peak(f)
             if p > self.out_peak:
                 self.out_peak = p
