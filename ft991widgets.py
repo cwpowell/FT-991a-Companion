@@ -53,7 +53,8 @@ class FrequencyDisplay(QWidget):
 
     def __init__(self, points=22):
         super().__init__()
-        self.hz, self.sel, self._wheel = 0, 6, 0
+        self.hz, self.sel, self._wheel, self.role = 0, 6, 0, ""
+        self.setAttribute(Qt.WidgetAttribute.WA_StyledBackground)
         self.setFocusPolicy(Qt.FocusPolicy.StrongFocus)
         lay = QHBoxLayout(self)
         lay.setSpacing(0)
@@ -103,12 +104,20 @@ class FrequencyDisplay(QWidget):
             self.tuned.emit(hz)
 
     def _show(self):
-        text = f"{self.hz:0{self.DIGITS}d}"
-        first = len(text) - len(text.lstrip("0"))
+        text = f"{self.hz:{self.DIGITS}d}" if self.hz else " " * self.DIGITS        # no zeros in front
         for i, label in enumerate(self.labels):
             label.setText(text[i])
             label.setFont(self.font_under if i == self.sel else self.font_plain)
-            label.setStyleSheet("color: rgba(128, 128, 128, 90);" if i < first else "")      # leading zeros
+        for dot, i in zip(self.dots, (2, 5)):
+            dot.setText("." if text[i] != " " else " ")
+
+    def set_role(self, role):
+        """"tx": this VFO is the one to transmit on (light blue). "on": it is transmitting (dark blue). "": neither."""
+        if role != self.role:
+            self.role = role
+            back, text = {"tx": ("#64b5f6", "black"), "on": ("#0d47a1", "white")}.get(role, ("transparent", ""))
+            self.setStyleSheet(f"FrequencyDisplay {{ background-color: {back}; border-radius: 4px; }}"
+                               + (f"QLabel {{ color: {text}; }}" if text else ""))
 
     def wheelEvent(self, ev):
         self._wheel += ev.angleDelta().y()            # a trackpad sends many small amounts: a step is 120
@@ -162,7 +171,7 @@ class MeterBar(QProgressBar):
                                f"QProgressBar::chunk {{ background-color: {colour}; }}")
         self._shown = now
         self.setValue(now[0])
-        self.setFormat(f"{self.name} {text}".replace("%", "%%"))
+        self.setFormat(f"{self.name} {text}")
 
     def idle(self):
         self.show_value(0, "—")

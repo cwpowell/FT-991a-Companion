@@ -1389,6 +1389,11 @@ class MainWindow(QWidget):
             if s[key] is not None and (self._free("vfo" + v) or s[key] == self.vfo[v].hz):
                 self.vfo[v].set_hz(s[key])
         split = bool(s["split"])
+        # as in K3panel: light blue for the VFO that transmits, dark blue while it does
+        on_air = live and bool(s["ptt"] or s["tuning"] or self.ptt_until or self.tci_transmitting()
+                               or time.monotonic() < self.live_until)
+        for v in "AB":
+            self.vfo[v].set_role("" if not live or (v == "B") != split else "on" if on_air else "tx")
         for v, role in (("A", "receive" if split else "receive and transmit"), ("B", "transmit" if split else "")):
             self.vfo_name[v].setText(f"VFO {v}" + (f": {role}" if role and live else ""))
         for w in (self.mode, self.band, self.power, self.ptt, self.tune_btn, self.split):

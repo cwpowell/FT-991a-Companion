@@ -164,6 +164,7 @@ class TciBridge:
         self._tx = None                      # the client transmitting
         self._power = None                   # RF power asked for, not yet sent
         self._power_next = 0.0
+        self._band_until = 0.0               # a band change is settling until then
         self._mode_sent = (None, 0.0)        # the mode last sent to the radio, and how long to go by it
         self.rx_sent = 0.0                   # when receive audio last went out
         self._tx_audio = False               # ...with its own audio
@@ -462,8 +463,12 @@ class TciBridge:
                             if which == 'A' and hasattr(radio, 'go_to'):
                                 mode, was = self._mode(), band_of(cur)
                                 radio.go_to(hz)
-                                if mode and band_of(hz) not in (None, was):
-                                    self._set_mode(mode)     # the band brought back its own last mode
+                                if band_of(hz) not in (None, was):
+                                    # The band brings back its own last mode. Data and CW are kept all
+                                    # the same; voice takes the band's sideband unless one is asked for.
+                                    self._band_until = time.monotonic() + 2.0
+                                    if mode and mode not in ('USB', 'LSB'):
+                                        self._set_mode(mode)
                             else:
                                 radio.set_freq(which, hz)
                         self._answer(c, key, hz, asked=change)
@@ -478,9 +483,11 @@ class TciBridge:
                         and HAM_TO_TCI.get(now or '') == args[1].lower():
                     ham = now                # it is in one already: CW-L stays CW-L, FM-N stays FM-N
                 if ham and radio.connected:
-                    if ham != now:
+                    # (after a band change what is known of the mode may be from before it)
+                    change = ham != now or time.monotonic() < self._band_until
+                    if change:
                         self._set_mode(ham)
-                    self._answer(c, 'modulation:0', args[1].lower(), asked=ham != now)
+                    self._answer(c, 'modulation:0', args[1].lower(), asked=change)
                 else:
                     self._answer(c, 'modulation:0', HAM_TO_TCI.get(now or '', 'usb'))
             elif name == 'rx_filter_band':   # rx_filter_band:0; asks, ...:0,low,high; sets

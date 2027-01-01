@@ -8,8 +8,8 @@ use until everything has moved.
 - **New: `ft991a-companion.py`, laid out as K3panel** (`ft991main.py`). The Radio tab has both VFOs, mode, bandwidth,
   band, AGC, split, the meters, PTT, the antenna tuner, power, and the radio's preamp, attenuator, noise blanker, DNR
   and notch. The Audio tab has the sound devices, the bridge and the receive filter. Connect starts the radio and its
-  sound together. It needs PyQt6. Not there yet: logging, the Function and Menu tabs,
-  and a local sound card. New tests: `tests/test-qt-main.py`, `tests/test-qt-cw.py`.
+  sound together. It needs PyQt6. Not there yet: the Function and Menu tabs, and a
+  local sound card. New tests: `tests/test-qt-main.py`, `tests/test-qt-cw.py`.
 - **K3panel's CW window** (`ft991cwwin.py`): a grid of macros in named profiles, F1 to F12, serial numbers with cut
   numbers, and CW, Edit and Settings tabs. The keying is the same as before, through cwdaemon or `keying-daemon.py`.
   There is no Arm: the key or paddles that you choose connect by themselves, also when they are plugged in later.
@@ -20,10 +20,16 @@ use until everything has moved.
 - **RIT and XIT**, by the radio's clarifier. They need the Raw CAT connection.
 - **SSNR**, the panel's noise reduction, with its level and Calibrate, on the Radio tab. What it learned is kept when the
   audio restarts, and it says when the mode has changed since.
+- **Logging**, in the CW window, as in K3panel (`ft991log.py`): an ADIF file, a logging program over UDP (as WSJT-X does)
+  and N3FJP programs, by the Log button or `<LOG>` in a macro. The report goes with the mode, 59 by voice and 599 in CW
+  and data, and one that you type is kept. The frequency logged is the transmit one, in split and with XIT too. A macro
+  profile can have a log file of its own. New test: `tests/test-qt-log.py`.
+- **The VFO displays** show no zeros in front. The VFO that transmits is light blue, and dark blue while it does.
 - **The TCI server**, on a Bridge tab, as in K3panel, for WSJT-Z, Subspace, FreeDV and other programs. It is the one of
   `ft991a-panel.py`, on the same port, 40003. New test: `tests/test-qt-tci.py`.
 - **TCI, in both programs:**
-  - **A band change from a program keeps the mode.** The radio brings back the mode last used on that band, and a program
+  - **A band change from a program keeps data and CW modes** (voice takes the band's own sideband, unless the program
+    asks for one). The radio brings back the mode last used on that band, and a program
     that then asked for the data mode it had been in was not obeyed, which left the radio in plain USB or LSB.
   - A program can transmit when no microphone is chosen.
   - A program that connects before the radio has answered is told that it is not ready, and not that it is on 0 Hz.

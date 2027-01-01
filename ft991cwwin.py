@@ -36,7 +36,7 @@ import time
 
 from PyQt6.QtCore import QByteArray, Qt, QTimer
 from PyQt6.QtGui import QKeySequence, QShortcut
-from PyQt6.QtWidgets import (QApplication, QCheckBox, QComboBox, QDoubleSpinBox, QGridLayout, QGroupBox, QHBoxLayout,
+from PyQt6.QtWidgets import (QApplication, QCheckBox, QComboBox, QDialog, QDialogButtonBox, QDoubleSpinBox, QGridLayout, QGroupBox, QHBoxLayout,
                              QLabel, QLineEdit, QPushButton, QScrollArea, QSlider, QSpinBox, QTabWidget, QVBoxLayout,
                              QWidget)
 
@@ -44,6 +44,8 @@ from ft991cat import FN
 from ft991cw import (CWD_MACROS, CWD_PORT, HALIKEY_DAH, HALIKEY_DIT, KEYD_PORT, KEYER_DEVICE_OLD, KEYER_DEVICES,
                      KEYER_MODES, VAIL_MODES_OFFERED, VAIL_NOTES, CwDaemonLink, DeviceMonitor, Keyer, KeyEventSender,
                      MidiPaddles, MidiSupport, Sidetone, VailConfig, cw_morse_events, cwd_clean, sleep_until)
+from ft991log import (LOG_DEFAULTS, LOG_MODES, LogSender, append_adif, default_report, log_settings, make_contact,
+                      wx_heartbeat, wx_logged, wx_status)
 from ft991widgets import RadioFunctions, WheelGuard
 
 WPM_MIN, WPM_MAX = 5, 60                      # what the keyer and the keying daemon take
@@ -51,7 +53,7 @@ WPM_MIN, WPM_MAX = 5, 60                      # what the keyer and the keying da
 # A macro may contain <TAGS>. These prosigns are sent as one character each, the one that cwdaemon and keying-daemon.py
 # use for it. (They are not the K3's: there AR is +, SK is * and AS is %.)
 CW_PROSIGNS = {"KN": "(", "AR": "*", "BT": "=", "AS": "&", "SK": "<", "VE": "!", "BK": ">"}
-CW_ACTIONS = ("INCR", "DECR", "CLRLOG")       # they send nothing, and act after the text has gone
+CW_ACTIONS = ("LOG", "INCR", "DECR", "CLRLOG")     # they send nothing, and act after the text has gone
 CW_TAGS = ("MYCALL", "CALL", "RST", "CNTR") + CW_ACTIONS
 CW_CUT = str.maketrans({"9": "N", "0": "T"})                       # a report: 599 is sent as 5NN
 CW_SERIAL_CUT = str.maketrans({"0": "T", "1": "A", "9": "N"})      # a serial number: 001 is sent as TTA
@@ -581,6 +583,10 @@ class CwWindow(QWidget):
         self._load_profiles()
         self.buttons, self.edit_fields, self.fkey_combos = [], [], []
         self._key_shown = None
+        self._rst_mode = None
+        self._presence_at = 0.0
+        self._log_trouble = None                       # from the sender's thread, for _refresh()
+        self.log_sender = LogSender(self._on_log_trouble)
         outer = QVBoxLayout(self)
         outer.setContentsMargins(4, 4, 4, 4)
         outer.setSpacing(3)
@@ -634,7 +640,10 @@ class CwWindow(QWidget):
         macros = [[str(label), str(text)] for label, text in p["macros"]][:rows * cols]
         macros += [["", ""] for _ in range(rows * cols - len(macros))]
         fkeys = {k: int(v) for k, v in dict(p.get("fkeys", {})).items() if k in CW_FKEYS and 0 <= int(v) < rows * cols}
-        return dict(rows=rows, cols=cols, macros=macros, fkeys=fkeys)
+        out = dict(rows=rows, cols=cols, macros=macros, fkeys=fkeys)
+        if p.get("adif_path"):                                         # this profile has a log file of its own
+            out["adif_path"] = str(p["adif_path"])
+        return out
 
     @property
     def cur(self):
@@ -686,6 +695,7 @@ class CwWindow(QWidget):
         stop = self._button("Stop", self._on_stop, tip="Stop sending, and let the key go, at once")
         stop.setStyleSheet("background-color: #e53935; color: white;")
         top.addWidget(stop)
+        top.addWidget(self._button("Log…", self._on_log_setup, tip="Where contacts are logged"))
         lay.addLayout(top)
 
         prow = QHBoxLayout()
@@ -739,11 +749,14 @@ class CwWindow(QWidget):
             qso.addWidget(e)
             return e
         self.call_entry = field("Call", 88, tip="Their call sign: <CALL> in a macro")
-        self.rst_entry = field("RST", 44, "599", "The report you send: <RST> in a macro")
-        self.rst_r_entry = field("R", 44, "599", "The report you received")
+        self.rst_entry = field("RST", 44, self.default_rst(), "The report you send: <RST> in a macro")
+        self.rst_r_entry = field("R", 44, self.default_rst(), "The report you received")
         self.nr_entry = field("CNT", 50, str(self.serial), "The serial number you send: <CNTR> in a macro", 4)
         self.nr_entry.editingFinished.connect(self._read_serial)
         self.nr_rcvd_entry = field("NR", 50, tip="The serial number you received", most=4)
+        self.call_entry.editingFinished.connect(self._send_presence)
+        qso.addWidget(self._button("Log", self.log_contact, 46, "Log this contact. The time, frequency, band, mode and "
+                                                                "power are filled in."))
         qso.addStretch(1)
         lay.addLayout(qso)
         fr = QHBoxLayout()
@@ -843,8 +856,123 @@ class CwWindow(QWidget):
             self.set_serial(n)
 
     def default_rst(self):
-        return "59" if self.host.radio.snapshot().get("mode") in ("USB", "LSB", "AM", "AMN", "FM", "FMN", "C4FM") \
-            else "599"
+        return default_report(self.host.radio.snapshot().get("mode"))
+
+    def _follow_mode(self):
+        """The reports go with the mode: 59 by voice, 599 in CW and data. One that you typed is left alone."""
+        mode = self.host.radio.snapshot().get("mode")
+        if mode and mode != self._rst_mode:
+            self._rst_mode = mode
+            for e in (self.rst_entry, self.rst_r_entry):
+                if e.text().strip() in ("59", "599", ""):
+                    e.setText(default_report(mode))
+
+    # ---- logging -----------------------------------------------------------------------------------------------------
+    def log_path(self):
+        """The ADIF file: the macro profile's own, or the usual one."""
+        return self.cur.get("adif_path") or log_settings(self.cfg)["adif_path"]
+
+    def log_contact(self, *_):
+        """Log the contact in the fields, and clear them. If the file cannot be written they stay, to try again."""
+        call = self.call_entry.text().strip().upper()
+        if not call:
+            return self._say(False, "type their call sign in Call before logging")
+        snap, c = self.host.radio.snapshot(), log_settings(self.cfg)
+        if not snap.get("freq") or not LOG_MODES.get(snap.get("mode")):
+            return self._say(False, "the radio's frequency and mode are not known, so nothing was logged")
+        if not (c["adif"] or c["udp"] or c["n3fjp"]):
+            return self._say(False, "logging is switched off: press Log…")
+        self._read_serial()
+        q = make_contact(snap, call, self.rst_entry.text().strip(), self.rst_r_entry.text().strip(), str(self.serial),
+                         self.nr_rcvd_entry.text().strip(), self.name_entry.text(), self.qth_entry.text(),
+                         self.cmt_entry.text(), self.mycall(), c["grid"])
+        self.host.log("Logged: " + q["record"].strip())                 # a last resort, if all else fails
+        if c["adif"]:
+            try:
+                append_adif(self.log_path(), q["record"])
+            except OSError as exc:
+                return self._say(False, f"the log file could not be written ({exc}), so this contact was not logged")
+        if c["udp"]:
+            self.log_sender.udp(c["udp_host"], c["udp_port"], *wx_logged(c["udp_id"], q))
+        if c["n3fjp"]:
+            self.log_sender.n3fjp(c["n3fjp_host"], c["n3fjp_port"], q["record"])
+        f = dict(q["fields"])
+        for e in (self.call_entry, self.nr_rcvd_entry, self.name_entry, self.qth_entry, self.cmt_entry):
+            e.clear()
+        for e in (self.rst_entry, self.rst_r_entry):
+            e.setText(self.default_rst())
+        self.call_entry.setFocus()
+        return self._say(True, f"Logged {call}, {f['mode']} {f['band']}.")
+
+    def _send_presence(self):
+        """Every 15 seconds, as WSJT-X does, and when a call is typed."""
+        self._presence_at = time.monotonic() + 15.0
+        c, s = log_settings(self.cfg), self.host.radio.snapshot()
+        if c["udp"]:
+            self.log_sender.udp(c["udp_host"], c["udp_port"], wx_heartbeat(c["udp_id"]),
+                                wx_status(c["udp_id"], s.get("freq") or 0, LOG_MODES.get(s.get("mode"), ("",))[0],
+                                          self.mycall(), c["grid"], self.call_entry.text().strip().upper(),
+                                          self.rst_entry.text().strip()), quiet=True)
+
+    def _on_log_setup(self):
+        c = log_settings(self.cfg)
+        d = self.log_dialog = QDialog(self)
+        d.setWindowTitle("Logging")
+        g = QGridLayout(d)
+        w = {}
+
+        def line(r, label, key, number=False):
+            if number:
+                w[key] = QSpinBox()
+                w[key].setRange(1, 65535)
+                w[key].setValue(c[key])
+            else:
+                w[key] = QLineEdit(c[key])
+                w[key].setMinimumWidth(240)
+            g.addWidget(QLabel(label), r, 0)
+            g.addWidget(w[key], r, 1)
+
+        def check(r, label, key):
+            w[key] = QCheckBox(label)
+            w[key].setChecked(c[key])
+            g.addWidget(w[key], r, 0, 1, 2)
+        check(0, "Keep an ADIF file", "adif")
+        line(1, "File", "adif_path")
+        own = QCheckBox(f"Use this file only with the macro profile {self.profile}")
+        own.setToolTip("For a contest log, for example. The other profiles keep the usual file.")
+        own.setChecked("adif_path" in self.cur)
+        w["adif_path"].setText(self.log_path())
+        g.addWidget(own, 2, 0, 1, 2)
+        check(3, "Send to a logging program over UDP (as WSJT-X does)", "udp")
+        line(4, "Address", "udp_host")
+        line(5, "Port", "udp_port", True)
+        line(6, "Name for this station", "udp_id")
+        check(7, "Send to an N3FJP program", "n3fjp")
+        line(8, "Address", "n3fjp_host")
+        line(9, "Port", "n3fjp_port", True)
+        line(10, "My grid", "grid")
+        g.addWidget(self._note("Port 2237 is the usual one for QLog, CQRLOG and N1MM. In N3FJP, switch on its TCP API in "
+                               "Settings; the usual port is 1100."), 11, 0, 1, 2)
+        buttons = QDialogButtonBox(QDialogButtonBox.StandardButton.Ok | QDialogButtonBox.StandardButton.Cancel)
+        buttons.accepted.connect(d.accept)
+        buttons.rejected.connect(d.reject)
+        g.addWidget(buttons, 12, 0, 1, 2)
+
+        def keep():
+            new = {k: x.isChecked() if isinstance(x, QCheckBox) else x.value() if isinstance(x, QSpinBox) else
+                   x.text().strip() or LOG_DEFAULTS[k] for k, x in w.items()}
+            new["grid"] = new["grid"][:2].upper() + new["grid"][2:4] + new["grid"][4:].lower()
+            path, usual = new.pop("adif_path"), c["adif_path"]
+            self.cur.pop("adif_path", None)
+            if own.isChecked():
+                self.cur["adif_path"] = path
+            else:
+                usual = path
+            self.cfg["logging"] = dict(new, adif_path=usual)
+            self.save()
+            self._presence_at = 0.0
+        d.accepted.connect(keep)
+        d.open()                                                        # the window goes on working meanwhile
 
     def send(self, value):
         """Send a macro or typed text. Returns True if it went. The action tags act only after it has: the serial
@@ -862,12 +990,16 @@ class CwWindow(QWidget):
                 return False
         elif not any(t in CW_ACTIONS for t in tags):
             return self._say(False, "this macro is empty (right-click it to set it)")
+        if "LOG" in tags:                                  # before the number moves on: it logs the one that was sent
+            if not self.log_contact():
+                return True                                # it was sent. The number and the fields stay as they are.
         step = tags.count("INCR") - tags.count("DECR")
         if step:
             self.set_serial(self.serial + step)
         if "CLRLOG" in tags:
             self.call_entry.clear()
-            self.rst_entry.setText(self.default_rst())
+            for e in (self.rst_entry, self.rst_r_entry):
+                e.setText(self.default_rst())
         return True
 
     def _send_typed(self):
@@ -1258,7 +1390,19 @@ class CwWindow(QWidget):
         self._show_monitor()
 
     # ---- the clock of the window ----------------------------------------------------------------------------------
+    def _on_log_trouble(self, text):
+        self._log_trouble = text
+        self.host.log(text)
+
     def _refresh(self):
+        self._follow_mode()
+        if time.monotonic() >= self._presence_at:
+            self._send_presence()
+        if self._log_trouble:
+            text, self._log_trouble = self._log_trouble, None
+            self.status.setText(text + ". (It is in the log file and in the log on the Server tab.)"
+                                if log_settings(self.cfg)["adif"] else text + ". (It is in the log on the Server tab.)")
+            self.status.setStyleSheet("color: #c62828;")
         text = self.op.refresh()
         if text:
             self._say(True, text)
@@ -1287,3 +1431,4 @@ class CwWindow(QWidget):
         self.timer.stop()
         self.save()
         self.op.shutdown()
+        self.log_sender.close()

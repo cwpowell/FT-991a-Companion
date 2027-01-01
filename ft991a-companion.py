@@ -21,7 +21,8 @@
 ft991a-companion.py - the FT-991A Companion in Qt 6, in the style of K3panel.
 
 It is being built in stages beside ft991a-panel.py, which stays the program to use until everything has moved. So
-far this one has the radio's controls and meters, its sound with SSNR, the knobs, TCI, and the CW window. Use one of the two at a time.
+far this one has the radio's controls and meters, its sound with SSNR, the knobs, TCI, and the CW window with logging.
+Use one of the two at a time.
 
     python3 ft991a-companion.py [--host H --port P --backend cat|hamlib]
 
@@ -34,7 +35,7 @@ import sys
 from pathlib import Path
 
 APP_NAME = "FT-991A Companion"
-__version__ = "2.0.0a4"
+__version__ = "2.0.0a5"
 
 
 def run(args):
