@@ -29,12 +29,14 @@ from PyQt6.QtGui import QKeySequence, QShortcut
 from PyQt6.QtWidgets import (QApplication, QCheckBox, QComboBox, QGridLayout, QGroupBox, QHBoxLayout, QLabel, QLineEdit,
                              QPlainTextEdit, QPushButton, QSlider, QSpinBox, QTabWidget, QVBoxLayout, QWidget)
 
-from ft991audio import AUDIO_OK, FILTER_GROUPS, FILTER_MIN_WIDTH, HAVE_NUMPY, HAVE_OPUS, LATENCY_CHOICES
-from ft991cat import (BACKENDS, BAND_BY_NAME, BANDS, LABEL_OF, MODES, CatRadio, Radio, band_of, bw_family, bw_hz,
+from ft991audio import (AUDIO_OK, FILTER_GROUPS, FILTER_MIN_WIDTH, HAVE_NUMPY, HAVE_OPUS, LATENCY_CHOICES, NR_LEVELS,
+                        NoiseCalibrator)
+from ft991cat import (BACKENDS, BAND_BY_NAME, BANDS, FREQ_MAX, FREQ_MIN, LABEL_OF, MODES, CatRadio, Radio, band_of, bw_family, bw_hz,
                       bw_plan, bw_steps, parse_frequency)
 from ft991cwwin import CwWindow
 from ft991link import AudioLink, audio_whole, filter_group, play_test_tone
-from ft991widgets import FrequencyDisplay, MeterBar, RadioFunctions, WheelGuard
+from ft991knobs import PowerMate, ShuttleXpress
+from ft991widgets import FrequencyDisplay, MeterBar, RadioFunctions, WheelGuard, WheelLabel
 
 SETTINGS_FILE = Path.home() / ".ft991a-companion.json"
 OLD_SETTINGS = (Path.home() / ".ft991a-panel.json", Path.home() / ".ft991a_panel.json")
@@ -42,6 +44,18 @@ STALE_AFTER = 3.0                 # seconds without a reply before what is shown
 PTT_LIMIT = 120.0                 # seconds: PTT lets go by itself
 TUNE_LIMIT = 25.0                 # seconds before a tuning cycle that is stuck is stopped
 ALC_SCALE = 2.0                   # the radio's own ALC meter is at mid-scale when CAT says a quarter
+NR_HOLD = 1.5                     # seconds after transmitting before SSNR follows the noise again
+# What a knob can adjust, as in K3panel
+KNOB_FUNCTIONS = (("VFO A", "vfoa"), ("VFO B", "vfob"), ("CW speed", "wpm"), ("RIT", "rit"), ("XIT", "xit"),
+                  ("Bandwidth", "bw"), ("Volume", "vol"))
+KNOB_NAMES = {code: name for name, code in KNOB_FUNCTIONS}
+POWERMATE_FUNCTIONS = ("vfoa", "rit", "wpm")          # a tap goes round these
+SHUTTLE_DEFAULTS = ("vfoa", "vfob", "wpm", "rit", "bw")
+KNOB_STATES = {"off": "off", "connected": "connected", "": "looking for it", "waiting": "not plugged in",
+               "in use": "another program is using it (K3panel, or the maker's own driver)",
+               "no access": "no permission to read it (see the udev rule in K3panel's notes)",
+               "no hidapi": "it needs hidapi: python3 -m pip install hidapi",
+               "no evdev": "it needs evdev: python3 -m pip install evdev"}
 S9_RAW = 128                      # the S meter's reading at S9, unless it was calibrated
 
 
@@ -79,6 +93,34 @@ def dotted(hz):
     return "—" if hz is None else f"{hz:,}".replace(",", ".")
 
 
+class NoiseHost:
+    """What the noise calibration (ft991audio.NoiseCalibrator) sees of the main window."""
+
+    def __init__(self, window):
+        self.w = window
+        self.append_log, self.audio_running = window.log, lambda: window.audio.running
+
+    radio = property(lambda self: self.w.radio)
+    nr = property(lambda self: self.w.audio.nr)
+    ptt_down = property(lambda self: bool(self.w.ptt_until))
+    tune_deadline = property(lambda self: self.w.tune_until)
+
+    def nr_refuse(self, text):
+        self.w.tell(False, text.rstrip("."))
+
+    def nr_say(self, text):
+        self.w.nr_note.setText(text[:1].upper() + text[1:])
+        self.w.nr_note_until = time.monotonic() + 15.0       # then the usual line comes back
+
+    def nr_running(self, on):
+        self.w.nr_cal_btn.setText("Cancel" if on else "Calibrate")
+
+    def nr_turned_on(self):
+        self.w.ssnr.setChecked(True)
+        self.w.audio.set_ssnr(on=True)
+        self.w.nr_mode = self.w.radio.snapshot()["mode"]
+
+
 class MainWindow(QWidget):
     def __init__(self, title, args):
         super().__init__()
@@ -98,6 +140,15 @@ class MainWindow(QWidget):
         self.audio_wanted = False
         self.next_report = 0.0
         self.filter_shown = None
+        self.nr_cal = NoiseCalibrator(NoiseHost(self))
+        self.nr_note_until = self.nr_tx_until = 0.0
+        self.nr_mode = None                                # the mode that the noise was measured in
+        self.sent = {}                                     # VFO -> the frequency last sent to it
+        self.clar_hz = 0                                   # the RIT and XIT offset that is shown
+        self.sending = False                               # a timer is running that will send what is in to_send
+        self.shuttle, self.powermate = ShuttleXpress(), PowerMate()
+        self.ring, self.ring_ticks = 0, 0
+        self.pm_down_at, self.pm_moved, self.pm_fine = 0.0, False, False
         self.setWindowTitle(title)
         lay = QVBoxLayout(self)
         lay.setContentsMargins(6, 4, 6, 4)
@@ -105,7 +156,9 @@ class MainWindow(QWidget):
         self.tabs = QTabWidget()
         self.tabs.addTab(self._radio_tab(), "Radio")
         self.tabs.addTab(self._audio_tab(), "Audio")
-        self.tabs.addTab(self._server_tab(args), "Server")
+        self.tabs.addTab(self._knobs_tab(), "Knobs")
+        self.server_tab = self._server_tab(args)
+        self.tabs.addTab(self.server_tab, "Server")
         lay.addWidget(self.tabs)
         row = QHBoxLayout()
         self.lamp = QLabel()
@@ -233,6 +286,28 @@ class MainWindow(QWidget):
         row.addWidget(self.split)
         row.addWidget(self.cw_btn)
         g.addLayout(row, 1, 2, 1, 4)
+        row = QHBoxLayout()
+        self.rit = self._button("RIT", lambda on: self._on_clarifier(rit=on), "Shift what you hear, not what you send",
+                                check=True, width=50)
+        self.xit = self._button("XIT", lambda on: self._on_clarifier(xit=on), "Shift what you send, not what you hear",
+                                check=True, width=50)
+        self.clar = WheelLabel("0 Hz")
+        self.clar.setAlignment(Qt.AlignmentFlag.AlignCenter)
+        self.clar.setMinimumWidth(80)
+        self.clar.setToolTip("The RIT and XIT offset. The mouse wheel changes it here, 10 Hz a step, and turns RIT on.")
+        self.clar.stepped.connect(lambda n: self._shift(10 * n))
+        down, up = (self._button(t, lambda _=False, n=n: self._shift(n), "10 Hz. Hold it to go on.", width=34)
+                    for t, n in (("−", -10), ("+", 10)))
+        for b in (down, up):
+            b.setAutoRepeat(True)
+            b.setAutoRepeatDelay(300)
+            b.setAutoRepeatInterval(80)
+        clear = self._button("Clr", lambda: self._shift(None), "Set the offset to 0", width=44)
+        for x in (self.rit, self.xit, down, self.clar, up, clear):
+            row.addWidget(x)
+        row.addStretch(1)
+        self.clar_controls = (self.rit, self.xit, down, self.clar, up, clear)
+        g.addLayout(row, 2, 0, 1, 6)
         lay.addWidget(box)
 
         box = QGroupBox("Meters / Gain")
@@ -274,15 +349,35 @@ class MainWindow(QWidget):
         g.addLayout(row, 6, 0, 1, 4)
         lay.addWidget(box)
 
-        box = QGroupBox("Noise (in the radio)")
-        row = QHBoxLayout(box)
-        self.nb, self.dnr = self._button("NB", tip="Noise blanker"), self._button("DNR", tip="Noise reduction")
-        self.notch = self._button("Auto notch", tip="Takes out steady tones. It takes out a CW signal too.")
-        self.dnr_level, self.dnr_lbl = QSlider(Qt.Orientation.Horizontal), QLabel()
-        self.dnr_level.setToolTip("How strongly DNR works")
-        self.dnr_lbl.setFixedWidth(22)
-        for x in (self.nb, self.dnr, self.dnr_level, self.dnr_lbl, self.notch):
-            row.addWidget(x, 1 if x is self.dnr_level else 0)
+        box = QGroupBox("Noise")
+        g = QGridLayout(box)
+        g.setVerticalSpacing(3)
+        row = QHBoxLayout()
+        self.ssnr = QCheckBox("SSNR")
+        self.ssnr.setToolTip("Noise reduction on this computer, in what you hear. It changes nothing that you send.")
+        self.ssnr.setChecked(bool(self.cfg.get("nr_on", False)))
+        self.ssnr.clicked.connect(self._on_ssnr)
+        self.nr_level = QComboBox()
+        for n in NR_LEVELS:
+            self.nr_level.addItem(str(n), n)
+        self.nr_level.setCurrentIndex(audio_whole(self.cfg.get("nr_level"), 8, 1, 20) - 1)
+        self.nr_level.setToolTip("How strongly SSNR works, 1 to 20")
+        self.nr_level.activated.connect(lambda _=0: self._on_ssnr_level())
+        self.nr_cal_btn = self._button("Calibrate", self._on_calibrate,
+                                       "Tunes to a quiet frequency nearby for a few seconds, learns the noise, and comes back")
+        self.nb = self._button("NB", tip="The radio's noise blanker")
+        self.notch = self._button("Notch", tip="The radio's auto notch: takes out steady tones, and a CW signal too")
+        self.dnr = self._button("DNR", tip="The radio's own noise reduction. With SSNR it is better left off.")
+        for x in (self.ssnr, QLabel("Level"), self.nr_level, self.nr_cal_btn):
+            row.addWidget(x)
+        row.addStretch(1)
+        for x in (self.nb, self.notch, self.dnr):
+            x.setMaximumWidth(62)
+            row.addWidget(x)
+        g.addLayout(row, 0, 0)
+        self.nr_note = self._note()
+        self.nr_note.setMinimumHeight(2 * self.nr_note.fontMetrics().lineSpacing())
+        g.addWidget(self.nr_note, 1, 0)
         lay.addWidget(box)
 
         box = QGroupBox("Transmit")
@@ -308,22 +403,24 @@ class MainWindow(QWidget):
         lay.addWidget(box)
         lay.addStretch(1)
         self.functions = RadioFunctions(
-            self, dict(rfg=self.rf, ipo=self.preamp, att=self.att, nb=self.nb, dnr=self.dnr, dnl=self.dnr_level,
-                       anf=self.notch), self.tell, dict(rfg=self.rf_lbl, dnl=self.dnr_lbl))
+            self, dict(rfg=self.rf, ipo=self.preamp, att=self.att, nb=self.nb, dnr=self.dnr, anf=self.notch),
+            self.tell, dict(rfg=self.rf_lbl))
         self._on_volume(self.audio.volume)
         self._on_mic_level(self.audio.mic_level)
         return w
 
-    def _may(self, tuning=False):
-        """May the radio be changed now? It says why not."""
+    def _why_not(self):
+        """Why the radio may not be changed now, or None."""
         s = self.radio.snapshot()
-        if not self.radio.connected:
-            return self.tell(False, "not connected to the radio")
-        if s["ptt"] or self.ptt_until:
-            return self.tell(False, "the radio is transmitting")
-        if not tuning and (self.tune_until or s["tuning"]):
-            return self.tell(False, "the antenna tuner is tuning")
-        return True
+        return ("not connected to the radio" if not self.radio.connected else
+                "the radio is transmitting" if s["ptt"] or self.ptt_until else
+                "the antenna tuner is tuning" if self.tune_until or s["tuning"] else
+                "the noise is being measured on another frequency (Cancel stops it)" if self.nr_cal.active else None)
+
+    def _may(self):
+        """May the radio be changed now? It says why not."""
+        why = self._why_not()
+        return self.tell(False, why) if why else True
 
     def _held(self, name, seconds=1.5):
         self.hold[name] = time.monotonic() + seconds
@@ -336,28 +433,79 @@ class MainWindow(QWidget):
         if v == "B" and not self.radio.can_vfo:
             self.tell(False, "VFO B needs the Raw CAT connection")
         elif self._may():
-            if not self.to_send:
-                QTimer.singleShot(70, self._send_tuning)
-            self.to_send[v] = hz
+            self._send_soon(v, hz)
             self._held("vfo" + v)
             return True
         self.vfo[v].set_hz(self.radio.snapshot()["freq" if v == "A" else "freq_b"] or 0)
         return False
 
-    def _send_tuning(self):
-        waiting, self.to_send = self.to_send, {}
-        for v, hz in waiting.items():
-            if v == "A":
-                self._go(hz)
-            else:
-                self.radio.set_freq(v, hz)
+    def _send_soon(self, what, value):
+        """Send the newest value of something in a moment. However fast a knob turns, the radio's line has to keep up
+        (it takes about 30 commands a second, and the meters need some of them)."""
+        self.to_send[what] = value
+        if not self.sending:
+            self.sending = True
+            QTimer.singleShot(60, self._send_waiting)
 
-    def _go(self, hz):
-        """VFO A to hz. On another band the radio's band key comes first, or it keeps the old band's settings."""
-        if self.radio.units == "raw":
-            self.radio.go_to(hz)
+    def _send_waiting(self):
+        line = getattr(self.radio, "userq", None)
+        if line is not None and line.qsize() > 3:              # it is behind: wait, and send only what is newest then
+            QTimer.singleShot(40, self._send_waiting)
+            return
+        self.sending = False
+        waiting, self.to_send = self.to_send, {}
+        if self._why_not():
+            return
+        for what, value in waiting.items():
+            if what == "clar":
+                self.radio.set_offset(value)
+            elif what == "bw":
+                self._set_bandwidth(value)
+            else:
+                self._go(value, what)
+
+    def _go(self, hz, v="A"):
+        """A VFO to hz. VFO A, after a jump to another band: the radio's band key comes first, or the radio keeps the old
+        band's settings. A small step is sent by itself, also over the edge of a band."""
+        radio = self.radio
+        now = radio.snapshot()["freq" if v == "A" else "freq_b"]
+        last = now if self._free("sent" + v) else self.sent.get(v)
+        self.sent[v] = hz
+        self._held("sent" + v, 2.5)
+        if radio.units != "raw":
+            radio.set_freq(v, hz)
+        elif v == "A" and last and abs(hz - last) > 200_000 and band_of(hz) != band_of(last):
+            radio.go_to(hz)
         else:
-            self.radio.set_freq("A", hz)
+            radio.send(f"F{v}{hz:09d};")                       # the next poll reads it back
+
+    # ---- RIT and XIT --------------------------------------------------------------------------------------------------
+    def _on_clarifier(self, rit=None, xit=None):
+        if self.radio.units != "raw":
+            self.tell(False, "it needs the Raw CAT connection")
+        elif self._may():
+            self._held("clar_on")
+            self.radio.set_clarifier(rit, xit)
+
+    def _shift(self, hz, quiet=False, which="rit"):
+        """Move the RIT and XIT offset by hz, or to 0 (None). It turns RIT (or XIT) on."""
+        if self.radio.units != "raw":
+            return None if quiet else self.tell(False, "it needs the Raw CAT connection")
+        if self._why_not():
+            return None if quiet else self._may()
+        offset = 0 if hz is None else max(-9999, min(9999, self.clar_hz + hz))
+        button = self.xit if which == "xit" else self.rit
+        if hz is not None and not button.isChecked() and (which == "xit" or quiet or not self.xit.isChecked()):
+            button.setChecked(True)
+            self._on_clarifier(**{which: True})
+        self._show_offset(offset)
+        self._held("clar")
+        self._send_soon("clar", offset)
+        return True
+
+    def _show_offset(self, hz):
+        self.clar_hz = hz
+        self.clar.setText(f"{hz:+d} Hz" if hz else "0 Hz")
 
     def _typed(self, v):
         try:
@@ -386,10 +534,15 @@ class MainWindow(QWidget):
 
     def _on_bw(self):
         s = self.radio.snapshot()
-        family, hz = bw_family(s["mode"], s["data_mode"]), self.bw.currentData()
-        if family and hz and hz in bw_steps(family) and self._may():
-            narrow, idx = bw_plan(family, hz, bool(s["narrow"]))
+        if bw_family(s["mode"], s["data_mode"]) and self._may():
             self._held("bw")
+            self._set_bandwidth(self.bw.currentData())
+
+    def _set_bandwidth(self, hz):
+        s = self.radio.snapshot()
+        family = bw_family(s["mode"], s["data_mode"])
+        if family and hz in bw_steps(family):
+            narrow, idx = bw_plan(family, hz, bool(s["narrow"]))
             self.radio.set_bandwidth(narrow, idx, narrow != bool(s["narrow"]))
 
     def _on_agc(self):
@@ -417,7 +570,12 @@ class MainWindow(QWidget):
             self._held(what, 2.0)
         self.vfo["A"].set_hz(hz)
         self.mode.setCurrentIndex(self.mode.findData(ham))
-        self._go(hz)
+        if self.radio.units == "raw":
+            self.radio.go_to(hz)
+        else:
+            self.radio.set_freq("A", hz)
+        self.sent["A"] = hz
+        self._held("sentA", 2.5)
         self.radio.set_mode(ham)
         self.log(f"{name}: {dotted(hz)} {LABEL_OF.get(ham, ham)}")
 
@@ -470,6 +628,7 @@ class MainWindow(QWidget):
         s = self.radio.snapshot()
         why = ("not connected to the radio" if not self.radio.connected else
                "the antenna tuner is tuning" if self.tune_until or s["tuning"] else
+               "the noise is being measured on another frequency (Cancel stops it)" if self.nr_cal.active else
                "CW is being sent" if self.cw.op.link.waiting or self.cw.op.sender.active() else None)
         if why:
             self.ptt.setChecked(False)
@@ -495,7 +654,215 @@ class MainWindow(QWidget):
         self.log("PTT off" + why)
 
     def _set_busy(self):
-        self.busy = ("PTT is on" if self.ptt_until else "the antenna tuner is tuning" if self.tune_until else None)
+        self.busy = ("PTT is on" if self.ptt_until else "the antenna tuner is tuning" if self.tune_until else
+                     "the noise is being measured on another frequency" if self.nr_cal.active else None)
+
+    # ---- SSNR: the noise reduction on this computer ---------------------------------------------------------------
+    def _on_ssnr(self, on):
+        self.audio.set_ssnr(on=on)
+        self.nr_note_until = 0.0
+        self.save_cfg()
+
+    def _on_ssnr_level(self):
+        self.audio.set_ssnr(level=self.nr_level.currentData())
+        self.save_cfg()
+
+    def _on_calibrate(self):
+        if not self.nr_cal.active and (self.cw.op.link.waiting or self.cw.op.sender.active()):
+            self.tell(False, "CW is being sent")
+        else:
+            self.nr_cal.start()                            # or cancel it, if it is running
+        self._set_busy()
+
+    def _watch_noise(self, s, now):
+        self.nr_cal.step()
+        nr, op = self.audio.nr, self.cw.op
+        if s["ptt"] or s["tuning"] or self.ptt_until or self.tune_until or op.sender.recently(1.0) or op.link.waiting:
+            self.nr_tx_until = now + NR_HOLD
+        if nr is not None:
+            nr.hold = now < self.nr_tx_until               # what is heard while transmitting is not the noise
+        self.nr_cal_btn.setEnabled(nr is not None and self.radio.connected)
+        if self.nr_cal.active or now < self.nr_note_until:
+            return
+        ssnr = self.audio.ssnr
+        if not HAVE_NUMPY:
+            text = "SSNR needs numpy: python3 -m pip install numpy"
+        elif ssnr is None or not ssnr.calibrated:
+            text = "Not calibrated. It follows the noise by itself; Calibrate makes it better."
+        else:
+            i = ssnr.info
+            steady = "steady" if i["cond"] >= 0.9 else "fairly steady" if i["cond"] >= 0.7 else "unsteady"
+            text = f"Calibrated in {LABEL_OF.get(self.nr_mode, 'another mode')}: noise {i['noise_dbfs']:.0f} dBFS, {steady}."
+            if s["mode"] and s["mode"] != self.nr_mode:
+                text += " The mode is another now: calibrate again."
+        if text != self.nr_note.text():
+            self.nr_note.setText(text)
+
+    # ---- the Knobs tab ------------------------------------------------------------------------------------------------
+    def _knobs_tab(self):
+        w = QWidget()
+        lay = QVBoxLayout(w)
+        c = self.cfg
+        box = QGroupBox("Griffin PowerMate")
+        g = QGridLayout(box)
+        g.setColumnStretch(3, 1)
+        self.pm_on, self.pm_note, self.pm_func = QCheckBox("Enable"), self._note(), QComboBox()
+        for code in POWERMATE_FUNCTIONS:
+            self.pm_func.addItem("Tune" if code == "vfoa" else KNOB_NAMES[code], code)
+        self.pm_func.setCurrentIndex(max(0, self.pm_func.findData(c.get("knob_func"))))
+        self.pm_func.activated.connect(lambda _=0: self._on_knob_settings())
+        g.addWidget(self.pm_on, 0, 0)
+        g.addWidget(QLabel("The knob adjusts"), 0, 1)
+        g.addWidget(self.pm_func, 0, 2)
+        g.addWidget(self.pm_note, 1, 0, 1, 4)
+        g.addWidget(self._note("Tap the knob to change what it adjusts. Press and turn for 1 Hz steps."), 2, 0, 1, 4)
+        lay.addWidget(box)
+        box = QGroupBox("Contour ShuttleXpress")
+        g = QGridLayout(box)
+        g.setColumnStretch(1, 1)
+        self.sx_on, self.sx_note, self.sx_button, self.sx_name = QCheckBox("Enable"), self._note(), [], []
+        g.addWidget(self.sx_on, 0, 0, 1, 2)
+        g.addWidget(self.sx_note, 1, 0, 1, 2)
+        g.addWidget(QLabel("A button chooses what the wheel and the ring adjust:"), 2, 0, 1, 2)
+        for i, usual in enumerate(SHUTTLE_DEFAULTS):
+            box_i = QComboBox()
+            for name, code in KNOB_FUNCTIONS:
+                box_i.addItem(name, code)
+            at = box_i.findData(c.get(f"sx_btn_{i}"))
+            box_i.setCurrentIndex(at if at >= 0 else box_i.findData(usual))
+            box_i.activated.connect(lambda _=0: self._on_knob_settings())
+            name = QLabel()
+            self.sx_button.append(box_i)
+            self.sx_name.append(name)
+            g.addWidget(name, 3 + i, 0)
+            g.addWidget(box_i, 3 + i, 1)
+        g.addWidget(self._note("The ring sweeps while you hold it, faster the further you turn it."), 8, 0, 1, 2)
+        lay.addWidget(box)
+        row = QHBoxLayout()
+        self.knob_step = QComboBox()
+        for hz in (1, 5, 10, 20, 50, 100, 500, 1000):
+            self.knob_step.addItem(f"{hz} Hz", hz)
+        self.knob_step.setCurrentIndex(max(0, self.knob_step.findData(audio_whole(c.get("knob_step"), 10, 1, 1000))))
+        self.knob_step.setToolTip("How far one click tunes, for the VFOs, RIT and XIT")
+        self.knob_step.activated.connect(lambda _=0: self._on_knob_settings())
+        row.addWidget(QLabel("Step for each click"))
+        row.addWidget(self.knob_step)
+        row.addStretch(1)
+        lay.addLayout(row)
+        lay.addStretch(1)
+        self.sx_active = audio_whole(c.get("sx_active"), 0, 0, 4)
+        self._name_buttons()
+        self.ring_timer = QTimer(self)
+        self.ring_timer.timeout.connect(self._ring_tick)
+        self.shuttle.jog.connect(lambda n: self.knob(self._shuttle_function(), n))
+        self.shuttle.ring.connect(self._on_ring)
+        self.shuttle.button.connect(self._on_shuttle_button)
+        self.powermate.turned.connect(self._on_powermate)
+        self.powermate.pressed.connect(self._on_powermate_press)
+        for reader, check, note, key in ((self.shuttle, self.sx_on, self.sx_note, "sx_enable"),
+                                         (self.powermate, self.pm_on, self.pm_note, "pm_enable")):
+            reader.status.connect(lambda state, n=note, r=reader: self._on_knob_state(r, n, state))
+            check.toggled.connect(lambda on, r=reader, k=key: self._on_knob_enable(r, k, on))
+            self._on_knob_state(reader, note, "off")
+            check.setChecked(c.get(key) is True)
+        return w
+
+    @staticmethod
+    def _on_knob_state(reader, note, state):
+        if state != "off" and reader.now == "off":
+            return                                         # from a thread that was told to stop meanwhile
+        note.setText("Status: " + KNOB_STATES.get(state, state) + ".")
+        note.setStyleSheet("color: #2e7d32; font-weight: bold;" if state == "connected" else "color: gray;")
+
+    def _on_knob_enable(self, reader, key, on):
+        if self.cfg.get(key, False) != on:
+            self.cfg[key] = on
+            self.save_cfg()
+        if on:
+            reader.start()
+        else:
+            reader.stop()
+            if reader is self.shuttle:
+                self._on_ring(0)
+
+    def _on_knob_settings(self):
+        self.cfg.update(knob_func=self.pm_func.currentData(), knob_step=self.knob_step.currentData(),
+                        sx_active=self.sx_active, **{f"sx_btn_{i}": b.currentData() for i, b in enumerate(self.sx_button)})
+        self.save_cfg()
+
+    def _name_buttons(self):
+        for i, label in enumerate(self.sx_name):
+            label.setText(f"{'▸ ' if i == self.sx_active else ''}Button {i + 1}")
+            label.setStyleSheet("font-weight: bold;" if i == self.sx_active else "")
+
+    def _shuttle_function(self):
+        return self.sx_button[self.sx_active].currentData()
+
+    def _on_shuttle_button(self, i, down):
+        if down and i < len(self.sx_button):
+            self.sx_active = i
+            self._name_buttons()
+            self._on_knob_settings()
+            self.log(f"ShuttleXpress: {KNOB_NAMES[self._shuttle_function()]}")
+
+    def _on_ring(self, position):
+        self.ring = position
+        if position and not self.ring_timer.isActive():
+            self.ring_ticks = 0
+            self.ring_timer.start(100)
+            self._ring_tick()
+        elif not position:
+            self.ring_timer.stop()
+
+    def _ring_tick(self):
+        """The ring is a speed. Tuning moves that many steps each time; the speed, the volume and the bandwidth move one
+        step, more often the further it is turned, or they would be at their end at once."""
+        way, far = (1 if self.ring > 0 else -1), abs(self.ring)
+        what = self._shuttle_function()
+        if what in ("vfoa", "vfob", "rit", "xit"):
+            self.knob(what, self.ring)
+        elif self.ring_ticks % max(1, 8 - far) == 0:
+            self.knob(what, way)
+        self.ring_ticks += 1
+
+    def _on_powermate(self, clicks):
+        self.pm_moved = True
+        self.knob(self.pm_func.currentData(), clicks, fine=self.pm_fine)
+
+    def _on_powermate_press(self, down):
+        if down:
+            self.pm_down_at, self.pm_moved, self.pm_fine = time.monotonic(), False, True
+            return
+        self.pm_fine = False
+        if not self.pm_moved and time.monotonic() - self.pm_down_at < 0.4:       # a tap, and not press and turn
+            self.pm_func.setCurrentIndex((self.pm_func.currentIndex() + 1) % self.pm_func.count())
+            self._on_knob_settings()
+            self.log(f"PowerMate: {self.pm_func.currentText()}")
+
+    def knob(self, what, clicks, fine=False):
+        """Turn something by a number of clicks. It is quiet when it cannot: a knob turns many times a second."""
+        if what == "vol":
+            return self.vol.setValue(self.vol.value() + 4 * clicks)
+        if what == "wpm":
+            return self.cw.change_wpm(clicks)
+        step = clicks * (1 if fine else self.knob_step.currentData())
+        if what in ("rit", "xit"):
+            return self._shift(step, quiet=True, which=what)
+        if self._why_not() or what == "vfob" and not self.radio.can_vfo:
+            return None
+        if what == "bw":
+            at = self.bw.currentIndex() + clicks
+            if self.bw.count() and self.bw.isEnabled():
+                self.bw.setCurrentIndex(max(0, min(self.bw.count() - 1, at)))
+                self._held("bw")
+                self._send_soon("bw", self.bw.currentData())
+            return None
+        v = "B" if what == "vfob" else "A"
+        if self.vfo[v].hz:
+            hz = max(FREQ_MIN, min(FREQ_MAX, self.vfo[v].hz + step))
+            self.vfo[v].set_hz(hz)
+            self.tune(v, hz)
+        return None
 
     # ---- the Audio tab ------------------------------------------------------------------------------------------------
     @staticmethod
@@ -627,9 +994,13 @@ class MainWindow(QWidget):
     def _restart_audio(self):
         self.save_cfg()
         if self.audio.running:
-            self.ptt_off(" (the audio was changed)")
-            self.audio.stop()
+            self._stop_audio("the audio was changed")
             self.start_audio()
+
+    def _stop_audio(self, why):
+        self.ptt_off(f" ({why})")
+        self.nr_cal.abort(why)                             # it goes back to your frequency first
+        self.audio.stop()
 
     def start_audio(self):
         self.audio_wanted = True
@@ -645,20 +1016,18 @@ class MainWindow(QWidget):
     def _on_audio_button(self):
         if self.audio.running:
             self.audio_wanted = False
-            self.ptt_off(" (the audio was stopped)")
-            self.audio.stop()
+            self._stop_audio("the audio was stopped")
         else:
             self.start_audio()
 
     def _on_rescan(self):
         """PortAudio only looks again when nothing is open, so everything that sounds is closed first."""
-        self.ptt_off(" (looking for sound devices)")
         op, was = self.cw.op, self.audio.running
         op.disconnect_key("looking for sound devices")
         op.sidetone.stop()
         self.cw.spot_btn.setChecked(False)
         op.spot = False
-        self.audio.stop()
+        self._stop_audio("looking for sound devices")
         self.audio.scan(again=True)
         self._fill_devices()
         op.key_changed()
@@ -768,6 +1137,7 @@ class MainWindow(QWidget):
         """The radio and its sound together."""
         if self.radio.thread is not None:
             self.ptt_off(" (disconnecting)")
+            self.nr_cal.abort("disconnecting")
             self.cw.op.stop()                              # nothing may go on being sent unseen
             self.cw.op.disconnect_key("the radio is not connected")
             self._let_go()
@@ -778,7 +1148,7 @@ class MainWindow(QWidget):
             return
         self.address = self.host_edit.text().strip()
         if not self.address:
-            self.tabs.setCurrentIndex(2)
+            self.tabs.setCurrentWidget(self.server_tab)
             self.tell(False, "type the address of the radio's computer first")
             return
         kind = BACKENDS[self.backend.currentText()]
@@ -789,12 +1159,13 @@ class MainWindow(QWidget):
         self.start_audio()
 
     def _let_go(self):
-        """Before the connection is closed: stop a tuning cycle, and give what was asked for time to be sent."""
+        """Before the connection is closed: stop a tuning cycle and a noise calibration, and give what was asked for time to be sent."""
+        self.nr_cal.abort("disconnecting")
         if self.radio.connected:
             if self.tune_until:
                 self.radio.tune_stop()
                 self.tune_until = 0.0
-            time.sleep(0.3)
+            time.sleep(0.5 if self.nr_cal.active else 0.3)
         self._set_busy()
 
     def toggle_cw(self):
@@ -818,6 +1189,7 @@ class MainWindow(QWidget):
         s = radio.snapshot()
         busy = radio.thread is not None
         live = radio.connected and time.time() - s["last_rx"] < STALE_AFTER
+        self._watch_noise(s, now)
         self._watch_transmit(s, now)
         text, colour = (("Not connected", "#9e9e9e") if not busy else ("Connecting…", "#fb8c00") if not radio.connected
                         else ("No answer: is the radio on?", "#fb8c00") if not live else
@@ -877,7 +1249,8 @@ class MainWindow(QWidget):
         self._pick(self.mode, self.mode.findData(s["mode"]), "mode")
         name = band_of(s["freq"])
         self._pick(self.band, self.band.findText(name) if name else -1, "band")
-        if live and name and s["mode"] and not s["ptt"] and self._free("band") and self._free("vfoA") and self._free("mode"):
+        if live and name and s["mode"] and not s["ptt"] and self._free("band") and self._free("vfoA") \
+                and self._free("mode") and not self.nr_cal.active:
             self.band_mem[name] = [s["freq"], s["mode"]]
             self.cfg["band_memory"] = self.band_mem
         family = bw_family(s["mode"], s["data_mode"]) if radio.can_bw else None
@@ -890,10 +1263,15 @@ class MainWindow(QWidget):
         self.bw.setEnabled(live and known)
         if known:
             self._pick(self.bw, self.bw.findData(bw_hz(family, s["narrow"], s["bw_idx"])), "bw")
+        for w in self.clar_controls:
+            w.setEnabled(live and raw and s.get("clar") is not None)
+        if s.get("clar") is not None and self._free("clar") and s.get("clar") != self.clar_hz:
+            self._show_offset(s.get("clar"))
         self.agc.setEnabled(live and s["agc"] is not None)
         if s["agc"] is not None:
             self._pick(self.agc, self.agc.findText(radio.AGC_NAME.get(s["agc"], "")), "agc")
-        for w, value, name in ((self.split, split, "split"), (self.atu, bool(s["tuner"]), "atu")):
+        for w, value, name in ((self.split, split, "split"), (self.atu, bool(s["tuner"]), "atu"),
+                               (self.rit, bool(s.get("rit")), "clar_on"), (self.xit, bool(s.get("xit")), "clar_on")):
             if self._free(name) and w.isChecked() != value:
                 w.setChecked(value)
         self.atu.setEnabled(live and s["tuner"] is not None and not s["tuning"])
@@ -971,6 +1349,9 @@ class MainWindow(QWidget):
             self.closing = True
             self.timer.stop()
             self.cfg["cw_open"] = self.cw.isVisible()
+            self.shuttle.stop()
+            self.powermate.stop()
+            self.ring_timer.stop()
             self.ptt_off(" (closing)")
             self.cw.shutdown()
             self.cw.close()

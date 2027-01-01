@@ -23,8 +23,8 @@ import math
 import time
 
 import ft991audio as A
-from ft991audio import (FILTER_GROUPS, HAVE_NUMPY, LATENCY_CHOICES, Node, RxAudioFilter, check_args, level_pct,
-                        make_args, pct_to_db)
+from ft991audio import (FILTER_GROUPS, HAVE_NUMPY, LATENCY_CHOICES, Node, RxAudioFilter, SpectralNR, check_args,
+                        level_pct, make_args, pct_to_db)
 
 OPUS_WIDTHS = {"narrow": "nb", "wide": "wb", "super-wide": "swb", "full": "fb"}     # as ft991a-panel.py saves them
 
@@ -47,6 +47,7 @@ class AudioLink:
     def __init__(self, settings, log):
         self.cfg, self.log = settings, lambda text: log("Audio: " + text)
         self.node, self.rx_filter = None, None
+        self.ssnr = None                                 # kept when the audio stops, with the noise that it learned
         self.mic_live, self.has_mic = False, False
         self.linked = False
         self.outputs, self.inputs = [], []               # [(index, name, sound system)]
@@ -149,6 +150,11 @@ class AudioLink:
         if HAVE_NUMPY:
             self.rx_filter = RxAudioFilter(args.rate)
             node.rxf = self.rx_filter
+            if self.ssnr is None or self.ssnr.rate != args.rate:
+                self.ssnr = SpectralNR(args.rate)
+            self.ssnr.muted, self.ssnr.capture = False, None
+            self.set_ssnr()
+            node.nr = self.ssnr
         self.node = node
         return True, f"{host}:{args.port}, " + ("microphone muted until PTT" if self.has_mic else "listening only")
 
@@ -174,6 +180,21 @@ class AudioLink:
         self.mic_live = bool(live) and self.has_mic
         if self.node is not None and self.has_mic:
             self.node.set_gain_db("in", pct_to_db(self.mic_level) if self.mic_live else -120.0)
+
+    @property
+    def nr(self):
+        """The noise reduction that is at work, or None."""
+        return self.ssnr if self.node is not None else None
+
+    def set_ssnr(self, on=None, level=None):
+        """Switch the noise reduction, or set its level (1 to 20)."""
+        if on is not None:
+            self.cfg["nr_on"] = bool(on)
+        if level is not None:
+            self.cfg["nr_level"] = audio_whole(level, 8, 1, 20)
+        if self.ssnr is not None:
+            self.ssnr.enabled = bool(self.cfg.get("nr_on", False))
+            self.ssnr.set_level(audio_whole(self.cfg.get("nr_level"), 8, 1, 20))
 
     def set_jitter(self, ms):
         self.cfg["audio_jitter"] = str(audio_whole(ms, 110, 20, 1000))

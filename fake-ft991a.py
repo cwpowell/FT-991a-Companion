@@ -75,6 +75,7 @@ class Sim:
         self.narrow = 0          # NA: 0 wide, 1 narrow
         self.data_mode = 1       # menu 062: 0 PSK, 1 OTHER
         self.fa_sets = 0         # how many FA set commands arrived (to check coalescing)
+        self.clar, self.rit, self.xit = 0, 0, 0
         self.alc_level = 40      # ALC reading while transmitting: audio is reaching the radio (0 = none)
         self.menu_raw = {}       # menu number -> raw value text; a test fills in the items it needs
         self.menu_reject = set()  # menu numbers whose writes the radio ignores (for tests)
@@ -264,7 +265,19 @@ class Sim:
                 self.fa_sets += 1
                 return None
             if c == "IF":
-                return f"IF000{self.freq:09d}+000000{self.mode}00" + "000" + ";"
+                return f"IF000{self.freq:09d}{self.clar:+05d}{self.rit}{self.xit}{self.mode}00" + "000" + ";"
+            if c == "RC":                                 # the clarifier: clear, up, down, and on for RX and for TX
+                self.clar = 0
+                return None
+            if c[:2] in ("RU", "RD") and len(c) == 6 and c[2:].isdigit():
+                self.clar = max(-9999, min(9999, self.clar + int(c[2:]) * (1 if c[1] == "U" else -1)))
+                return None
+            if c in ("RT0", "RT1"):
+                self.rit = int(c[2])
+                return None
+            if c in ("XT0", "XT1"):
+                self.xit = int(c[2])
+                return None
             if c == "MD0":
                 return f"MD0{self.mode};"
             if c.startswith("MD0") and len(c) == 4:

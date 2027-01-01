@@ -12,3 +12,6 @@ python-rtmidi
 # keying-daemon.py, on the radio's computer, needs pyserial (pip install pyserial); the panel does not.
 # Only for ft991a-companion.py, the Qt 6 version that is being built (ft991a-panel.py does not need it):
 PyQt6
+# ... and for its Knobs tab (ShuttleXpress, PowerMate):
+hidapi
+evdev; sys_platform == "linux"

@@ -483,7 +483,8 @@ class CatRadio:
         return dict(freq=None, mode=None, ptt=None, power_w=None, tuner=None, tuning=False,
                     po_w=None, swr=None, alc=None, po_raw=None, swr_raw=None, alc_raw=None,
                     freq_b=None, vfo_sel=None, split=None, s_raw=None, s_db=None,
-                    bw_idx=None, narrow=None, data_mode=None, agc=None, last_rx=0.0)
+                    bw_idx=None, narrow=None, data_mode=None, agc=None, last_rx=0.0,
+                    rit=None, xit=None, clar=None)          # the clarifier: for receive, for transmit, and by how many Hz
 
     def snapshot(self):
         with self.lock:
@@ -566,6 +567,18 @@ class CatRadio:
         self.send(f"{'FA' if which == 'A' else 'FB'}{hz:09d};")
         self.send("FA;" if which == "A" else "FB;")
         self.send("IF;")
+
+    def set_clarifier(self, rit=None, xit=None):
+        """Switch the clarifier on or off for receive (RIT) and for transmit (XIT)."""
+        for cmd, on in (("RT", rit), ("XT", xit)):
+            if on is not None:
+                self.send(f"{cmd}{int(on)};")
+        self.send("IF;")
+
+    def set_offset(self, hz):
+        """The clarifier's offset. RU and RD move it, so it is cleared first; the two go out as one."""
+        hz = max(-9999, min(9999, int(hz)))
+        self.send("RC;" + (f"R{'U' if hz > 0 else 'D'}{abs(hz):04d};" if hz else ""))
 
     def go_to(self, hz):
         """Tune VFO A for a program. A frequency by itself moves the VFO but leaves the radio on the
@@ -724,6 +737,9 @@ class CatRadio:
                 if c == "IF" and len(msg) >= 27 and msg[5:14].isdigit():
                     st["freq"] = int(msg[5:14])
                     st["mode"] = CAT_MODE.get(msg[21], msg[21])
+                    if msg[14] in "+-" and msg[15:19].isdigit():
+                        st["clar"] = int(msg[14:19])
+                        st["rit"], st["xit"] = msg[19] == "1", msg[20] == "1"
                 elif c == "FA" and len(msg) == 11 and msg[2:].isdigit():
                     st["freq"] = int(msg[2:])
                 elif c == "FB" and len(msg) == 11 and msg[2:].isdigit():

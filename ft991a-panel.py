@@ -91,7 +91,7 @@ from pathlib import Path
 from tkinter import messagebox, simpledialog, ttk
 
 # The engine: no user interface in these three files (they must stay beside this one).
-from ft991audio import (
+from ft991audio import (NoiseCalibrator,
     sd, AUDIO_OK, AUDIO_ERR, _app_dirs, _bundled_opus, opuslib, HAVE_OPUS, OPUS_ERR, ENGINE_VERSION,
     OPUS_RATES, OPUS_FRAME_MS, OPUS_SIGNALS, LATENCY_CHOICES, pick_latency, DEFAULTS, make_args, check_args,
     JitterBuffer, Node, is_virtual_cable, pct_to_db, level_pct, np, HAVE_NUMPY, NR_LEVELS, SpectralNR,
@@ -1651,282 +1651,6 @@ class MeterBar(tk.Canvas):
             self.create_line(x, 0, x, h, fill="#222", width=2)
 
 
-class NoiseCalibrator:
-    """Auto-calibrate for the noise reduction.
-
-    It retunes VFO A to a quiet frequency beside the one you are on, listens to the noise there,
-    teaches the noise reduction what that noise sounds like (and tunes the subtraction to the
-    level and to how steady the noise is), and retunes to where you were.
-
-    The radio is away from your frequency while it runs, so:
-      * the speakers are silent, and PTT and Tune are refused until the radio is back;
-      * anything unexpected (the audio stops, the mode changes, something keys the radio) first
-        puts the radio back on your frequency, and only then ends;
-      * if somebody else changes the frequency, or the connection is lost, it ends without
-        touching the radio, because putting it "back" would then be the wrong thing to do.
-
-    Candidates are tried nearest first. A frequency is taken as noise only if the audio there has no
-    narrow line (a carrier, a whistle, a voice) and its power is steady (no speech, no static
-    crashes, no fading). With nothing found it uses the least bad one and says so."""
-
-    SETTLE = 1.2           # seconds to wait after a retune before listening (network, buffers, AGC)
-    LISTEN = 1.5           # seconds to listen at each candidate frequency
-    FINAL = 4.0            # seconds of noise to measure for the profile
-    TUNE_WAIT = 3.0        # seconds for the radio to reach a frequency
-    OFFSETS_KHZ = {"ssb": (3.75, -3.75, 6.25, -6.25, 8.75, -8.75),
-                   "am": (10, -10, 15, -15, 20, -20),
-                   "fm": (25, -25, 50, -50, 75, -75)}
-    MAX_PEAK_DB, MAX_NONSTAT, SILENT_DBFS = 6.0, 2.5, -85.0
-    COMMON_MIN = 3         # a line at the same pitch on this many frequencies belongs to the receiver
-    SSB_MIN_APART = 3500   # Hz: nearer than this, the signal you are on is inside the audio passband
-
-    def khz(self, hz):
-        """An offset from the starting frequency, in kHz, as +3.75 or -6.25 (whole numbers without a tail)."""
-        return f"{(hz - self.orig) / 1000:+.2f}".rstrip("0").rstrip(".")
-
-    def candidates(self, orig, fam):
-        """The frequencies to listen on, nearest first. For SSB-type modes they are 1.25 kHz away
-        from the busy whole and half kilohertz (stations sit on round frequencies), counted on the
-        absolute grid and not from where you happen to be tuned, and never nearer than 3.5 kHz."""
-        out = []
-        for k in self.OFFSETS_KHZ[fam]:
-            hz = orig + int(round(1000 * k))
-            if fam == "ssb":
-                hz = 500 * round((hz - 250) / 500) + 250          # x.25 or x.75 kHz
-                while abs(hz - orig) < self.SSB_MIN_APART:
-                    hz += 500 if hz >= orig else -500
-            if 30000 <= hz <= 470000000 and hz != orig and hz not in out:
-                out.append(hz)
-        return out
-
-    def __init__(self, panel):
-        self.p = panel
-        self.active = False
-        self.state = None
-
-    @staticmethod
-    def family(mode):
-        if mode in ("AM", "AMN"):
-            return "am"
-        if mode in ("FM", "FMN", "FM-D"):
-            return "fm"
-        if mode == "C4FM":
-            return None
-        return "ssb"                       # SSB, CW, RTTY and the data modes
-
-    def at(self, snap, hz):
-        return snap.get("freq") is not None and abs(snap["freq"] - hz) < 5
-
-    # ---- start and end ----------------------------------------------------------------------
-    def start(self):
-        p = self.p
-        if self.active:
-            return self.abort("cancelled by you")
-        if not HAVE_NUMPY:
-            return messagebox.showinfo("Noise reduction", "Noise reduction needs numpy: pip install numpy")
-        if p.nr is None or not p.audio_running():
-            return messagebox.showinfo("Noise reduction", "Start the audio first: the calibration listens "
-                                                          "to the radio's audio.")
-        if not p.radio.connected:
-            return messagebox.showinfo("Noise reduction", "Connect to the radio first: the calibration "
-                                                          "retunes it.")
-        s = p.radio.snapshot()
-        if s.get("freq") is None or s.get("mode") is None:
-            return messagebox.showinfo("Noise reduction", "The radio's frequency and mode are not known yet.")
-        if s.get("ptt") or p.ptt_down or s.get("tuning") or p.tune_deadline:
-            return messagebox.showinfo("Noise reduction", "Not while the radio is transmitting or tuning.")
-        fam = self.family(s["mode"])
-        if fam is None:
-            return messagebox.showinfo("Noise reduction", "C4FM is a digital mode, so noise reduction does "
-                                                          "not apply.")
-        self.orig, self.mode = s["freq"], s["mode"]
-        self.cands = self.candidates(self.orig, fam)
-        if not self.cands:
-            return messagebox.showinfo("Noise reduction", "No frequency to listen on beside this one.")
-        self.i, self.results, self.forced, self.uncertain = 0, [], False, False
-        self.common = None                      # (pitch in Hz, on how many frequencies) of a receiver line
-        self.wrong_since = None
-        self.active = True
-        p.nr.muted, p.nr.capture = True, None
-        p.nr_btn.configure(text="Cancel")
-        p.append_log(f"Noise calibration: looking for a quiet frequency beside "
-                     f"{self.orig / 1e6:.6f} MHz (the speakers are silent, PTT and Tune are off until "
-                     "it is done)")
-        self.tune(self.cands[0], "settle")
-
-    def tune(self, hz, then):
-        self.target, self.state, self.after, self.t0 = hz, "tuning", then, time.monotonic()
-        self.p.radio.set_freq("A", int(hz))
-        self.say(f"Calibrating: tuning to {hz / 1e6:.3f} MHz ...")
-
-    def say(self, text):
-        self.p.nr_status.set(text)
-
-    def restore(self, message):
-        """Put the radio back on the frequency you were on, then finish."""
-        self.message, self.state, self.t0, self.retried = message, "restoring", time.monotonic(), False
-        self.p.nr.capture = None if self.p.nr else None
-        self.p.radio.set_freq("A", int(self.orig))
-        self.say("Calibrating: returning to your frequency ...")
-
-    def done(self, message):
-        p = self.p
-        if p.nr is not None:
-            p.nr.muted, p.nr.capture = False, None
-        self.active, self.state = False, None
-        p.nr_btn.configure(text="Auto-calibrate")
-        p.nr_status.set(message)
-        p.append_log("Noise calibration: " + message)
-
-    def abort(self, reason, restore=True):
-        if not self.active or self.state == "restoring":
-            return
-        radio = self.p.radio
-        if restore and radio.connected and not self.at(radio.snapshot(), self.orig):
-            self.restore(f"stopped ({reason}); the radio is back on {self.orig / 1e6:.6f} MHz")
-        else:
-            self.done(f"stopped ({reason})")
-
-    # ---- the steps, called every 100 ms by the panel's tick ----------------------------------
-    def step(self):
-        if not self.active:
-            return
-        p, now = self.p, time.monotonic()
-        s = p.radio.snapshot()
-        if not p.radio.connected:
-            return self.done("the connection to the radio was lost; the radio was left as it is")
-        if self.state == "restoring":
-            return self.step_restoring(s, now)
-        if p.nr is None or not p.audio_running():
-            return self.abort("the audio stopped")
-        if s.get("ptt") or p.ptt_down:
-            return self.abort("the radio is transmitting")
-        if s.get("mode") != self.mode:
-            return self.abort("the mode was changed")
-        if self.state != "tuning" and not self.at(s, self.target):
-            self.wrong_since = self.wrong_since or now
-            if now - self.wrong_since > 1.5:
-                return self.done("the frequency was changed by something else; the radio was left as it is")
-        else:
-            self.wrong_since = None
-        nr = p.nr
-        if self.state == "tuning":
-            if self.at(s, self.target):
-                self.state, self.t0 = "settle", now
-            elif now - self.t0 > self.TUNE_WAIT:
-                self.abort("the radio did not tune")
-        elif self.state == "settle":
-            if now - self.t0 >= self.SETTLE:
-                nr.capture, self.s_samples, self.cap_start = [], [], now
-                self.state = "final" if self.forced else "listen"
-        elif self.state in ("listen", "final"):
-            if s.get("s_raw") is not None:
-                self.s_samples.append(s["s_raw"])
-            self.say(f"Calibrating: listening at {self.khz(self.target)} kHz ...")
-            if self.state == "listen" and now - self.cap_start >= self.LISTEN:
-                self.evaluate()
-            elif self.state == "final" and now - self.cap_start >= self.FINAL:
-                self.finish_profile()
-
-    def evaluate(self):
-        p, nr = self.p, self.p.nr
-        frames = list(nr.capture)
-        feat = (nr.features(frames) if len(frames) >= 60 else
-                dict(peak_db=99.0, peak_hz=0.0, excess=np.full(8, 99.0), lo=0, nonstat=99.0, dbfs=-120.0))
-        silent = feat["dbfs"] < self.SILENT_DBFS
-        ok = (not silent and feat["peak_db"] < self.MAX_PEAK_DB and feat["nonstat"] < self.MAX_NONSTAT)
-        s_avg = (sum(self.s_samples) / len(self.s_samples)) if self.s_samples else None
-        self.results.append(dict(hz=self.target, ok=ok, silent=silent, s=s_avg, **feat))
-        what = ("no sound (is the squelch closed?)" if silent else "noise only" if ok else
-                "not clear: " + ("a carrier or a tone" if feat["peak_db"] >= self.MAX_PEAK_DB
-                                else "unsteady, speech or static"))
-        p.append_log(f"Noise calibration: {self.khz(self.target)} kHz: {what} "
-                     f"(line {feat['peak_db']:.0f} dB at {feat['peak_hz']:.0f} Hz, "
-                     f"steadiness {feat['nonstat']:.1f}, "
-                     f"level {feat['dbfs']:.0f} dBFS"
-                     + (f", S-meter {s_avg:.0f}" if s_avg is not None else "") + ")")
-        if ok:                                     # keep listening here: the same audio becomes the profile
-            self.state = "final"
-            return
-        nr.capture = []
-        if self.try_common():
-            return
-        self.i += 1
-        if self.i < len(self.cands):
-            return self.tune(self.cands[self.i], "settle")
-        usable = [r for r in self.results if not r["silent"]]
-        if not usable:
-            return self.abort("there was no sound on any of the frequencies tried; open the squelch")
-        best = min(usable, key=lambda r: r["peak_db"] + 2.0 * max(0.0, r["nonstat"] - self.MAX_NONSTAT))
-        self.uncertain, self.forced = True, True
-        p.append_log(f"Noise calibration: no clear frequency; using {self.khz(best['hz'])} kHz")
-        self.tune(best["hz"], "settle")
-
-    def try_common(self):
-        """Is the line that spoils the frequencies the receiver's own? A signal changes pitch when the
-        radio is retuned, so a line at the SAME pitch on three or more different frequencies cannot be
-        one: it comes from the receiver or the audio path (a spur, a tone, hum). It is then treated as
-        part of the noise: left out when judging a frequency, and left in the profile, where the noise
-        reduction takes it out like the rest. Returns True when it has chosen a frequency."""
-        p, nr = self.p, self.p.nr
-        usable = [r for r in self.results if not r["silent"]]
-        if len(usable) < self.COMMON_MIN:
-            return False
-        stack = np.stack([r["excess"] for r in usable])
-        count = (stack >= self.MAX_PEAK_DB).sum(axis=0)
-        hit = count >= self.COMMON_MIN
-        if not hit.any():
-            return False
-        mask = np.convolve(hit.astype(int), np.ones(7, dtype=int), "same") > 0      # a few bins either side
-        for r in usable:
-            rest = r["excess"][~mask]
-            r["peak_rest"] = float(rest.max()) if rest.size else 0.0
-        clear = [r for r in usable if r["peak_rest"] < self.MAX_PEAK_DB and r["nonstat"] < self.MAX_NONSTAT]
-        if not clear:
-            return False
-        best = clear[0]                                           # the nearest: they were tried in order
-        strongest = int(np.argmax(np.where(mask, stack.mean(axis=0), -1e9)))
-        pitch = (usable[0]["lo"] + strongest) * nr.rate / nr.n
-        self.common, self.forced = (pitch, int(count[strongest])), True
-        p.append_log(f"Noise calibration: the same steady line, near {pitch:.0f} Hz, is on "
-                     f"{int(count[strongest])} different frequencies, so it comes from the receiver and "
-                     f"not from a signal. It is treated as noise. Using {self.khz(best['hz'])} kHz")
-        self.tune(best["hz"], "settle")
-        return True
-
-    def finish_profile(self):
-        p, nr = self.p, self.p.nr
-        frames = list(nr.capture)
-        nr.capture = None
-        if len(frames) < 150:
-            return self.abort("too little audio arrived to measure the noise")
-        info = nr.build_profile(frames)
-        nr.enabled = True
-        p.nr_on.set(True)
-        steady = ("steady" if info["cond"] >= 0.9 else "fairly steady" if info["cond"] >= 0.7 else "unsteady")
-        text = (f"calibrated at {self.khz(self.target)} kHz: noise {info['noise_dbfs']:.0f} dBFS, "
-                f"{steady}"
-                + (", level still changing" if abs(info["trend_db"]) > 3 else "")
-                + (f", with a steady line near {self.common[0]:.0f} Hz that comes from the receiver, "
-                   "so it is reduced too" if self.common else "")
-                + (", NO CLEAR FREQUENCY, so it may include a signal" if self.uncertain else "")
-                + f". Noise reduction is on, level {nr.level}.")
-        p.append_log(f"Noise calibration: profile from {info['frames']} windows; steadiness "
-                     f"{info['nonstat']:.2f}, variability {info['variability']:.2f}, trend "
-                     f"{info['trend_db']:+.1f} dB, cautiousness {info['cond']:.2f}")
-        self.restore(text)
-
-    def step_restoring(self, s, now):
-        if self.at(s, self.orig):
-            return self.done(self.message)
-        if now - self.t0 > 4.0 and not self.retried:
-            self.retried = True
-            self.p.radio.set_freq("A", int(self.orig))
-        elif now - self.t0 > 9.0:
-            self.done(f"WARNING: could not confirm that the radio is back on {self.orig / 1e6:.6f} MHz; "
-                      "check its frequency")
-
-
 class FreqDisplay(tk.Frame):
     """Nine-digit frequency readout (100 MHz down to 1 Hz).
 
@@ -3257,6 +2981,18 @@ class Panel:
                         + ("microphone muted" if self.has_mic_path() else "listen only") + ")")
 
     # ---- noise reduction ---------------------------------------------------------------------
+    def nr_refuse(self, text):                 # what the NoiseCalibrator (ft991audio.py) asks of the panel
+        messagebox.showinfo("Noise reduction", text)
+
+    def nr_say(self, text):
+        self.nr_status.set(text)
+
+    def nr_running(self, on):
+        self.nr_btn.configure(text="Cancel" if on else "Auto-calibrate")
+
+    def nr_turned_on(self):
+        self.nr_on.set(True)
+
     def on_nr_toggle(self):
         if self.nr is not None:
             self.nr.enabled = self.nr_on.get()

@@ -601,6 +601,9 @@ class CwWindow(QWidget):
         geom = self.cfg.get("cw_geom")
         if geom:
             self.restoreGeometry(QByteArray(base64.b64decode(geom)))
+        self.save_timer = QTimer(self)
+        self.save_timer.setSingleShot(True)
+        self.save_timer.timeout.connect(self.save)
         self.timer = QTimer(self)
         self.timer.timeout.connect(self._refresh)
         self.timer.start(100)
@@ -814,6 +817,12 @@ class CwWindow(QWidget):
         if wpm != self.op.wpm:
             self.op.set_wpm(wpm)
             self.save()
+
+    def change_wpm(self, steps):
+        """Faster or slower, from a knob. It is saved a moment after the last step."""
+        self.op.set_wpm(self.op.wpm + steps)
+        self.show_wpm(self.op.wpm)
+        self.save_timer.start(1000)
 
     def show_wpm(self, wpm):
         self.wpm.blockSignals(True)

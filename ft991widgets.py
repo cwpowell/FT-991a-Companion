@@ -128,6 +128,20 @@ class FrequencyDisplay(QWidget):
             super().keyPressEvent(ev)
 
 
+class WheelLabel(QLabel):
+    """A reading that the mouse wheel steps."""
+    stepped = pyqtSignal(int)
+    _wheel = 0
+
+    def wheelEvent(self, ev):
+        self._wheel += ev.angleDelta().y()
+        steps = int(self._wheel / 120)
+        if steps:
+            self._wheel -= steps * 120
+            self.stepped.emit(steps)
+        ev.accept()
+
+
 class MeterBar(QProgressBar):
     """K3panel's meter: a bar with its reading written in it."""
     BLUE, GREEN, AMBER, RED = "#1e88e5", "#43a047", "#fb8c00", "#e53935"
