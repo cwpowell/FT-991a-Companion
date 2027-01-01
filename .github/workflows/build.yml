@@ -3,29 +3,55 @@ name: Build installers
 # Builds the macOS disk images (Apple Silicon and Intel), the Windows program and installer, and the Linux program
 # on GitHub's own machines, because each can only be built on its own kind of computer.
 #
-# Run it from the Actions tab: "Build installers", then "Run workflow".
-# Or push a tag such as v1.0.0 to build and draft a release.
+# As in k3panel:
+#   - a push to main (release.sh does it): if the version in ft991a-companion.py has no tag yet, build, and publish it as
+#     the release vVERSION. If a build fails, nothing is published.
+#   - a tag such as v2.0.1: the same, for that tag.
+#   - by hand (Actions, "Build installers", "Run workflow"): only build. The files are on the page of that run.
 
 on:
   workflow_dispatch:
-    inputs:
-      version:
-        description: "Version number (leave empty to use the one in ft991a-companion.py)"
-        required: false
-        default: ""
-      commit_files:
-        description: "Also commit the built files into the MacOS and Windows folders"
-        type: boolean
-        default: false
   push:
+    branches: [main]
     tags: ["v*"]
 
 permissions:
-  contents: write
+  contents: read
 
 jobs:
+  check:
+    name: Version
+    runs-on: ubuntu-latest
+    outputs:
+      version: ${{ steps.v.outputs.version }}
+      build: ${{ steps.v.outputs.build }}
+      publish: ${{ steps.v.outputs.publish }}
+    steps:
+      - uses: actions/checkout@v6
+      - id: v
+        run: |
+          V="$(python3 packaging/version.py)"
+          OUT="$(git ls-remote --tags origin "refs/tags/v$V")"          # empty: this version is not out yet
+          BUILD=true; PUBLISH=true
+          if [ "${{ github.event_name }}" = "workflow_dispatch" ]; then
+            PUBLISH=false
+          elif [ "${{ github.ref_type }}" = "tag" ]; then
+            if [ "${{ github.ref_name }}" != "v$V" ]; then
+              echo "::error::The tag is ${{ github.ref_name }}, but the version in ft991a-companion.py is $V."
+              exit 1
+            fi
+          elif [ -n "$OUT" ]; then
+            BUILD=false; PUBLISH=false                      # main has changed, but this version is out already
+          fi
+          echo "version $V, build $BUILD, publish $PUBLISH"
+          { echo "version=$V"; echo "build=$BUILD"; echo "publish=$PUBLISH"; } >> "$GITHUB_OUTPUT"
+
   macos:
     name: macOS (${{ matrix.label }})
+    needs: check
+    if: needs.check.outputs.build == 'true'
+    env:
+      PANEL_VERSION: ${{ needs.check.outputs.version }}
     runs-on: ${{ matrix.os }}
     strategy:
       fail-fast: false
@@ -40,18 +66,6 @@ jobs:
       - uses: actions/setup-python@v6
         with:
           python-version: "3.12"
-      - name: Version number
-        shell: bash
-        run: |
-          S="$(python3 packaging/version.py)"
-          V="${{ github.event.inputs.version }}"
-          if [ -z "$V" ] && [ "${{ github.ref_type }}" = "tag" ]; then V="${{ github.ref_name }}"; fi
-          V="${V#v}"
-          if [ -n "$V" ] && [ "$V" != "$S" ]; then
-            echo "::error::The version asked for ($V) is not the one in ft991a-companion.py ($S). Leave the Version box empty, or change __version__ in ft991a-companion.py first."
-            exit 1
-          fi
-          echo "PANEL_VERSION=$S" >> "$GITHUB_ENV"
       - name: Build the app and the disk image
         run: bash packaging/build-macos.sh
       - name: Self-test report
@@ -65,24 +79,16 @@ jobs:
 
   windows:
     name: Windows
+    needs: check
+    if: needs.check.outputs.build == 'true'
+    env:
+      PANEL_VERSION: ${{ needs.check.outputs.version }}
     runs-on: windows-latest
     steps:
       - uses: actions/checkout@v6
       - uses: actions/setup-python@v6
         with:
           python-version: "3.12"
-      - name: Version number
-        shell: bash
-        run: |
-          S="$(python3 packaging/version.py)"
-          V="${{ github.event.inputs.version }}"
-          if [ -z "$V" ] && [ "${{ github.ref_type }}" = "tag" ]; then V="${{ github.ref_name }}"; fi
-          V="${V#v}"
-          if [ -n "$V" ] && [ "$V" != "$S" ]; then
-            echo "::error::The version asked for ($V) is not the one in ft991a-companion.py ($S). Leave the Version box empty, or change __version__ in ft991a-companion.py first."
-            exit 1
-          fi
-          echo "PANEL_VERSION=$S" >> "$GITHUB_ENV"
       - name: Install Inno Setup
         shell: pwsh
         run: choco install innosetup --yes --no-progress
@@ -101,6 +107,10 @@ jobs:
 
   linux:
     name: Linux
+    needs: check
+    if: needs.check.outputs.build == 'true'
+    env:
+      PANEL_VERSION: ${{ needs.check.outputs.version }}
     # the oldest Ubuntu that GitHub has: a program built here also runs on newer systems (glibc 2.35, Mint 21 and later)
     runs-on: ubuntu-22.04
     steps:
@@ -108,18 +118,6 @@ jobs:
       - uses: actions/setup-python@v6
         with:
           python-version: "3.12"
-      - name: Version number
-        shell: bash
-        run: |
-          S="$(python3 packaging/version.py)"
-          V="${{ github.event.inputs.version }}"
-          if [ -z "$V" ] && [ "${{ github.ref_type }}" = "tag" ]; then V="${{ github.ref_name }}"; fi
-          V="${V#v}"
-          if [ -n "$V" ] && [ "$V" != "$S" ]; then
-            echo "::error::The version asked for ($V) is not the one in ft991a-companion.py ($S). Leave the Version box empty, or change __version__ in ft991a-companion.py first."
-            exit 1
-          fi
-          echo "PANEL_VERSION=$S" >> "$GITHUB_ENV"
       - name: Libraries
         run: |
           sudo apt-get update
@@ -138,52 +136,27 @@ jobs:
           if-no-files-found: error
 
   publish:
-    name: Collect the files
-    needs: [macos, windows, linux]
+    name: Publish the release
+    needs: [check, macos, windows, linux]
+    if: needs.check.outputs.publish == 'true'
     runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    env:
+      PANEL_VERSION: ${{ needs.check.outputs.version }}
+      GH_TOKEN: ${{ github.token }}
+      GH_REPO: ${{ github.repository }}
     steps:
-      - uses: actions/checkout@v6
       - uses: actions/download-artifact@v8
         with:
           path: artifacts
           merge-multiple: true
-      - name: Version number
+      - name: Make the release, with the files attached
         run: |
-          S="$(python3 packaging/version.py)"
-          V="${{ github.event.inputs.version }}"
-          if [ -z "$V" ] && [ "${{ github.ref_type }}" = "tag" ]; then V="${{ github.ref_name }}"; fi
-          V="${V#v}"
-          if [ -n "$V" ] && [ "$V" != "$S" ]; then
-            echo "::error::The version asked for ($V) is not the one in ft991a-companion.py ($S). Leave the Version box empty, or change __version__ in ft991a-companion.py first."
-            exit 1
-          fi
-          echo "PANEL_VERSION=$S" >> "$GITHUB_ENV"
-      - name: Put the files in the MacOS and Windows folders
-        if: github.event_name == 'workflow_dispatch' && inputs.commit_files
-        run: |
-          set -e
           ls -l artifacts
-          mkdir -p MacOS Windows
-          git rm -q --ignore-unmatch -- 'MacOS/*.dmg' 'Windows/*.exe'     # only this version stays
-          rm -f MacOS/*.dmg Windows/*.exe
-          cp artifacts/*.dmg MacOS/
-          cp artifacts/*.exe Windows/
-          git config user.name "github-actions[bot]"
-          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
-          git add MacOS Windows
-          if git diff --cached --quiet; then
-            echo "Nothing new to commit."
-          else
-            git commit -m "Add installers for version $PANEL_VERSION"
-            git pull --rebase origin "${{ github.ref_name }}"
-            git push origin "HEAD:${{ github.ref_name }}"
-          fi
-      - name: Draft a release with the files attached
-        env:
-          GH_TOKEN: ${{ github.token }}
-        run: |
           TAG="v$PANEL_VERSION"
-          gh release create "$TAG" artifacts/* --draft --target "$GITHUB_SHA" \
+          case "$PANEL_VERSION" in *rc*) KIND=--prerelease ;; *) KIND=--latest ;; esac
+          gh release create "$TAG" artifacts/* --target "$GITHUB_SHA" "$KIND" \
             --title "FT-991A Companion $PANEL_VERSION" \
-            --notes "Installers for macOS (Apple Silicon and Intel) and Windows, and a program for Linux." \
+            --notes "Installers for macOS (Apple Silicon and Intel) and Windows, and a program for Linux. What is new: [CHANGELOG.md](https://github.com/$GH_REPO/blob/$TAG/CHANGELOG.md)" \
             || gh release upload "$TAG" artifacts/* --clobber

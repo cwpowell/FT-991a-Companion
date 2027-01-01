@@ -19,6 +19,7 @@ The panel has moved to Qt 6, to look and work like K3panel: `ft991a-companion.py
   buffer of the whole sound device, to 1.3 ms in this case, until the audio was restarted. It is now mixed into the radio's
   sound. The sidetone of a key or paddles, which needs its own, leaves the buffer at the device's usual 11 ms.
 - **Spot is on the Radio tab too**, the RF gain reads 0 to 100%, and the antenna tuner's button is yellow when it is bypassed.
+- **`release.sh`** makes a release, as in k3panel: GitHub builds and publishes what is pushed to `main` with a new version.
 - **Installers** (`packaging/`): now of `ft991a-companion.py`, with Qt. The Windows one replaces FT-991A Panel. New: a program
   for Linux (`packaging/build-linux.sh`). On a Mac it needs macOS 13 or later. New test: `tests/test-qt-tabs.py`.
 

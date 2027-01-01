@@ -101,8 +101,8 @@ Opus. The settings are in `~/.ft991a-companion.json`.
 
 ## Installers (no Python needed)
 
-Ready-to-run versions are built by GitHub's own machines, because each can only be built on its own system. They are on the **Releases** page of this repository,
-with the version in the file names:
+Ready-to-run versions are built by GitHub's own machines, because each can only be built on its own
+system. They are on the **Releases** page of this repository, with the version in the file names:
 
 - macOS 13 or later: `ft-991a-apple-silicon-<version>.dmg` and `ft-991a-intel-<version>.dmg`.
 - Windows: `FT-991A-Companion-Setup-<version>.exe` (installer) and `FT-991A-Companion-<version>.exe`
@@ -110,9 +110,15 @@ with the version in the file names:
 - Linux (x86_64, Mint 21 or Ubuntu 22.04 and later): `ft-991a-linux-x86_64-<version>.tar.gz`. Unpack it and start
   `FT-991A-Companion`. It needs `libportaudio2`.
 
-To make a new build, open the **Actions** tab, choose **Build installers** and click **Run
-workflow**, leaving the Version box empty (the version is the one in `ft991a-companion.py`). The
-finished files are attached to a draft release; publish it to put them on the Releases page.
+**To make a release** (the maintainer, as in k3panel): work on the branch `dev`, and then
+
+```
+sh release.sh 2.0.1
+```
+
+It sets the version, commits what is pending, and pushes `dev` and `main`. GitHub builds the installers and publishes them.
+If a build fails, nothing is published. To only build, choose **Build installers** and **Run workflow** on the **Actions**
+tab; the files are then on the page of that run.
 
 The `MacOS/` and `Windows/` folders have a README each with the details, including how to get past
 the first-start warnings from macOS and Windows (the apps are not signed). Every build checks itself
