@@ -49,13 +49,14 @@ while (m := re.compile(rb"<(\w+):(\d+)>").search(b, i)): n = int(m[2]); r[m[1].d
 say("the file: lengths in bytes, and every field", r["call"] == "W1AW/É" and r["name"] == "Zoë" and r["comment"] == "a <b> c" and r["freq"] == "14.025300" and (r["band"], r["mode"], r["rst_sent"], r["rst_rcvd"]) == ("20m", "CW", "579", "599") and r["station_callsign"] == "NK8O" and r["my_gridsquare"] == "EN34" and "stx" not in r and abs(int(r["time_on"][:2]) - time.gmtime().tm_hour) in (0, 23), str(r))
 say("over UDP, types 5 and 12", until(lambda: kind(5) and kind(12)))
 s = Stream(kind(5)[0]); s.i = 12; ident, off, call, grid, hz, mode, rs, rr, pwr, cmt, name, on, op, my, mygrid, xs, xr = s.text(), s.when(), s.text(), s.text(), s.get("Q"), *[s.text() for _ in range(6)], s.when(), *[s.text() for _ in range(5)]
-say("type 5 reads back whole", (ident, call, hz, mode, rs, rr, name, my, mygrid) == ("FT-991A", "W1AW/É", 14025300, "CW", "579", "599", "Zoë", "NK8O", "EN34") and s.i == len(s.b) and off[2] == 1 and off[0] == int(time.time() // 86400) + 2440588)
+say("type 5 reads back whole", (ident, call, hz, mode, rs, rr, name, my, mygrid) == ("FT-991A WRITELOG", "W1AW/É", 14025300, "CW", "579", "599", "Zoë", "NK8O", "EN34") and s.i == len(s.b) and off[2] == 1 and off[0] == int(time.time() // 86400) + 2440588)
 s = Stream(kind(12)[0]); s.i = 12; s.text(); a = s.text(); say("type 12 is the same record", body.strip() in a and "<eoh>" in a and s.i == len(s.b))
 say("N3FJP has it", until(lambda: n3) and n3[0].startswith("<CMD><ADDADIFRECORD><VALUE><call:") and n3[0].endswith("</VALUE></CMD>\r\n"))
-cw.call_entry.setText("K1ABC"); cw.call_entry.editingFinished.emit(); say("a typed call is announced, for a look-up", until(lambda: any(b"K1ABC" in g for g in kind(1)))); s = Stream(kind(1)[-1]); s.i = 12; say("status: the frequency and mode", (s.text(), s.get("Q"), s.text()) == ("FT-991A", 14025300, "CW")); cw.call_entry.clear()
+cw.call_entry.setText("K1ABC"); cw.call_entry.editingFinished.emit(); say("a typed call is announced, for a look-up", until(lambda: any(b"K1ABC" in g for g in kind(1)))); s = Stream(kind(1)[-1]); s.i = 12; say("status: the frequency and mode", (s.text(), s.get("Q"), s.text()) == ("FT-991A WRITELOG", 14025300, "CW")); cw.call_entry.clear()
 
 from PyQt6.QtTest import QTest
 cw.call_entry.clear(); QTest.keyClicks(cw.call_entry, "nk8o/p"); cw.call_entry.setCursorPosition(1); QTest.keyClicks(cw.call_entry, "x"); say("a call is in capitals as it is typed", cw.call_entry.text() == "NXK8O/P" and cw.call_entry.cursorPosition() == 2, cw.call_entry.text()); cw.call_entry.clear()
+say("the tag for QLog can be switched off, and is not doubled", L.log_ident(dict(udp_id="X", lookup=False)) == "X" and L.log_ident(dict(udp_id="X WRITELOG", lookup=True)) == "X WRITELOG")
 print("--- 2. the report goes with the mode")
 def five(snapshot, **k):
     s = Stream(L.wx_logged("x", L.make_contact(snapshot, "W1AW"), **k)[0]); s.i = 12; s.text(); s.when(); s.text(); s.text(); s.get("Q"); return s.text()

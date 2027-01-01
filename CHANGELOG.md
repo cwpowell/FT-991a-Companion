@@ -11,6 +11,8 @@ The panel has moved to Qt 6, to look and work like K3panel: `ft991a-companion.py
 - **The window fits the screen.** The Radio tab is lower, on a low screen the tabs scroll, and the window stays above the Dock.
   It opens where and as large as you left it.
 - Call signs are in capitals as you type them.
+- **QLog looks a call up when you leave the Call box**: name, QTH and earlier contacts. Without a grid it does that only for
+  a program with WRITELOG in its name, so that is added to ours (a switch in the logging setup).
 - **SSNR works again at once after you transmit**, in less than 0.1 s. When it was not calibrated it took the silence for the
   noise, and let the noise through at full strength for a second and a half afterwards.
 - **Spot and macros no longer make the radio's sound tick** on a Mac. Their tone had a stream of its own, and every stream there sets the

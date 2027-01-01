@@ -44,8 +44,8 @@ from ft991cat import FN
 from ft991cw import (CWD_MACROS, CWD_PORT, HALIKEY_DAH, HALIKEY_DIT, KEYD_PORT, KEYER_DEVICE_OLD, KEYER_DEVICES,
                      KEYER_MODES, VAIL_MODES_OFFERED, VAIL_NOTES, CwDaemonLink, DeviceMonitor, Keyer, KeyEventSender,
                      MidiPaddles, MidiSupport, Sidetone, VailConfig, cw_morse_events, cwd_clean, sleep_until)
-from ft991log import (LOG_DEFAULTS, LOG_MODES, LogSender, append_adif, default_report, log_settings, make_contact,
-                      wx_heartbeat, wx_logged, wx_status)
+from ft991log import (LOG_DEFAULTS, LOG_MODES, LogSender, append_adif, default_report, log_ident, log_settings,
+                      make_contact, wx_heartbeat, wx_logged, wx_status)
 from ft991widgets import Capitals, RadioFunctions, WheelGuard
 
 WPM_MIN, WPM_MAX = 5, 60                      # what the keyer and the keying daemon take
@@ -911,7 +911,7 @@ class CwWindow(QWidget):
             except OSError as exc:
                 return self._say(False, f"the log file could not be written ({exc}), so this contact was not logged")
         if c["udp"]:
-            self.log_sender.udp(c["udp_host"], c["udp_port"], *wx_logged(c["udp_id"], q, c["sideband"]))
+            self.log_sender.udp(c["udp_host"], c["udp_port"], *wx_logged(log_ident(c), q, c["sideband"]))
         if c["n3fjp"]:
             self.log_sender.n3fjp(c["n3fjp_host"], c["n3fjp_port"], q["record"])
         f = dict(q["fields"])
@@ -927,8 +927,8 @@ class CwWindow(QWidget):
         self._presence_at = time.monotonic() + 15.0
         c, s = log_settings(self.cfg), self.host.radio.snapshot()
         if c["udp"]:
-            self.log_sender.udp(c["udp_host"], c["udp_port"], wx_heartbeat(c["udp_id"]),
-                                wx_status(c["udp_id"], s.get("freq") or 0, LOG_MODES.get(s.get("mode"), ("",))[0],
+            self.log_sender.udp(c["udp_host"], c["udp_port"], wx_heartbeat(log_ident(c)),
+                                wx_status(log_ident(c), s.get("freq") or 0, LOG_MODES.get(s.get("mode"), ("",))[0],
                                           self.mycall(), c["grid"], self.call_entry.text().strip().upper(),
                                           self.rst_entry.text().strip()), quiet=True)
 
@@ -968,16 +968,19 @@ class CwWindow(QWidget):
         check(7, "Say USB or LSB there, not SSB", "sideband")
         w["sideband"].setToolTip("For QLog and N1MM. Switch it off for CQRLOG, which would log the mode as USB, not SSB. "
                                  "The ADIF file always has both.")
-        check(8, "Send to an N3FJP program", "n3fjp")
-        line(9, "Address", "n3fjp_host")
-        line(10, "Port", "n3fjp_port", True)
-        line(11, "My grid", "grid")
+        check(8, "Have QLog look up a call when you leave the Call box", "lookup")
+        w["lookup"].setToolTip("It adds WRITELOG to the name above. QLog then shows the name, QTH and earlier contacts "
+                               "without waiting for a grid.")
+        check(9, "Send to an N3FJP program", "n3fjp")
+        line(10, "Address", "n3fjp_host")
+        line(11, "Port", "n3fjp_port", True)
+        line(12, "My grid", "grid")
         g.addWidget(self._note("Port 2237 is the usual one for QLog, CQRLOG and N1MM. In N3FJP, switch on its TCP API in "
-                               "Settings; the usual port is 1100."), 12, 0, 1, 2)
+                               "Settings; the usual port is 1100."), 13, 0, 1, 2)
         buttons = QDialogButtonBox(QDialogButtonBox.StandardButton.Ok | QDialogButtonBox.StandardButton.Cancel)
         buttons.accepted.connect(d.accept)
         buttons.rejected.connect(d.reject)
-        g.addWidget(buttons, 13, 0, 1, 2)
+        g.addWidget(buttons, 14, 0, 1, 2)
 
         def keep():
             new = {k: x.isChecked() if isinstance(x, QCheckBox) else x.value() if isinstance(x, QSpinBox) else

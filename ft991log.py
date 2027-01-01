@@ -30,7 +30,8 @@ from pathlib import Path
 
 LOG_ID = "FT-991A"                            # what a logging program calls us
 LOG_FILE = Path.home() / "ft991a_log.adi"
-LOG_DEFAULTS = dict(udp=True, udp_host="127.0.0.1", udp_port=2237, udp_id=LOG_ID, sideband=True, n3fjp=False,
+LOG_DEFAULTS = dict(udp=True, udp_host="127.0.0.1", udp_port=2237, udp_id=LOG_ID, sideband=True, lookup=True,
+                    n3fjp=False,
                     n3fjp_host="127.0.0.1", n3fjp_port=1100, adif=True, adif_path=str(LOG_FILE), grid="")
 
 LOG_BANDS = ((1.8, 2.0, "160m"), (3.5, 4.0, "80m"), (5.06, 5.45, "60m"), (7.0, 7.3, "40m"), (10.1, 10.15, "30m"),
@@ -56,6 +57,12 @@ def log_settings(cfg):
     saved = cfg.get("logging")
     return dict(LOG_DEFAULTS, **{k: v for k, v in (saved if isinstance(saved, dict) else {}).items()
                                  if type(v) is type(LOG_DEFAULTS.get(k))})
+
+
+def log_ident(c):
+    """The name that a logging program sees. QLog looks a call up (name, QTH, earlier contacts) when it gets a grid with
+    it, as from WSJT-X, or when the program's name has WRITELOG in it: that one knows no grids either."""
+    return c["udp_id"] + (" WRITELOG" if c["lookup"] and "WRITELOG" not in c["udp_id"] else "")
 
 
 # ---- ADIF -------------------------------------------------------------------------------------------------------
