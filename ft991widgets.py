@@ -21,7 +21,7 @@ own functions, and a guard that keeps the mouse wheel from changing a setting.""
 import time
 
 from PyQt6.QtCore import QEvent, QObject, QSize, Qt, pyqtSignal
-from PyQt6.QtGui import QColor, QFont, QPainter
+from PyQt6.QtGui import QColor, QFont, QPainter, QValidator
 from PyQt6.QtWidgets import (QAbstractButton, QComboBox, QDoubleSpinBox, QHBoxLayout, QLabel, QProgressBar,
                              QSizePolicy, QSlider, QSpinBox, QWidget)
 
@@ -140,6 +140,14 @@ class FrequencyDisplay(QWidget):
             self.select(self.sel + (1 if k == Qt.Key.Key_Right else -1))
         else:
             super().keyPressEvent(ev)
+
+
+class Capitals(QValidator):
+    """Call signs: whatever is typed or pasted into the field becomes capitals."""
+
+    def validate(self, text, pos):
+        caps = "".join(c.upper() if len(c.upper()) == 1 else c for c in text)     # (as long as it was: the cursor stays)
+        return QValidator.State.Acceptable, caps, pos
 
 
 class OneLine(QLabel):

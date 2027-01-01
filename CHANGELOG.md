@@ -10,6 +10,7 @@ The panel has moved to Qt 6, to look and work like K3panel: `ft991a-companion.py
 - **The Function and Menu tabs** (`ft991tabs.py`): the radio's functions in five pages, and all 153 items of its menu.
 - **The window fits the screen.** The Radio tab is lower, on a low screen the tabs scroll, and the window stays above the Dock.
   It opens where and as large as you left it.
+- Call signs are in capitals as you type them.
 - **SSNR works again at once after you transmit**, in less than 0.1 s. When it was not calibrated it took the silence for the
   noise, and let the noise through at full strength for a second and a half afterwards.
 - **Spot and macros no longer make the radio's sound tick** on a Mac. Their tone had a stream of its own, and every stream there sets the

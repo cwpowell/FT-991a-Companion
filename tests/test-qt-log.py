@@ -54,6 +54,8 @@ s = Stream(kind(12)[0]); s.i = 12; s.text(); a = s.text(); say("type 12 is the s
 say("N3FJP has it", until(lambda: n3) and n3[0].startswith("<CMD><ADDADIFRECORD><VALUE><call:") and n3[0].endswith("</VALUE></CMD>\r\n"))
 cw.call_entry.setText("K1ABC"); cw.call_entry.editingFinished.emit(); say("a typed call is announced, for a look-up", until(lambda: any(b"K1ABC" in g for g in kind(1)))); s = Stream(kind(1)[-1]); s.i = 12; say("status: the frequency and mode", (s.text(), s.get("Q"), s.text()) == ("FT-991A", 14025300, "CW")); cw.call_entry.clear()
 
+from PyQt6.QtTest import QTest
+cw.call_entry.clear(); QTest.keyClicks(cw.call_entry, "nk8o/p"); cw.call_entry.setCursorPosition(1); QTest.keyClicks(cw.call_entry, "x"); say("a call is in capitals as it is typed", cw.call_entry.text() == "NXK8O/P" and cw.call_entry.cursorPosition() == 2, cw.call_entry.text()); cw.call_entry.clear()
 print("--- 2. the report goes with the mode")
 def five(snapshot, **k):
     s = Stream(L.wx_logged("x", L.make_contact(snapshot, "W1AW"), **k)[0]); s.i = 12; s.text(); s.when(); s.text(); s.text(); s.get("Q"); return s.text()

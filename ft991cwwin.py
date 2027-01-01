@@ -46,7 +46,7 @@ from ft991cw import (CWD_MACROS, CWD_PORT, HALIKEY_DAH, HALIKEY_DIT, KEYD_PORT, 
                      MidiPaddles, MidiSupport, Sidetone, VailConfig, cw_morse_events, cwd_clean, sleep_until)
 from ft991log import (LOG_DEFAULTS, LOG_MODES, LogSender, append_adif, default_report, log_settings, make_contact,
                       wx_heartbeat, wx_logged, wx_status)
-from ft991widgets import RadioFunctions, WheelGuard
+from ft991widgets import Capitals, RadioFunctions, WheelGuard
 
 WPM_MIN, WPM_MAX = 5, 60                      # what the keyer and the keying daemon take
 
@@ -692,6 +692,7 @@ class CwWindow(QWidget):
         top.addWidget(QLabel("My Call"))
         self.mycall_edit = QLineEdit(str(self.cfg.get("cw_mycall", "")).upper())
         self.mycall_edit.setFixedWidth(76)
+        self.mycall_edit.setValidator(Capitals(self))
         self.mycall_edit.editingFinished.connect(self.save)
         top.addWidget(self.mycall_edit)
         top.addWidget(QLabel("WPM"))
@@ -770,6 +771,7 @@ class CwWindow(QWidget):
         self.nr_entry = field("CNT", 50, str(self.serial), "The serial number you send: <CNTR> in a macro", 4)
         self.nr_entry.editingFinished.connect(self._read_serial)
         self.nr_rcvd_entry = field("NR", 50, tip="The serial number you received", most=4)
+        self.call_entry.setValidator(Capitals(self))
         self.call_entry.editingFinished.connect(self._send_presence)
         qso.addWidget(self._button("Log", self.log_contact, 46, "Log this contact. The time, frequency, band, mode and "
                                                                 "power are filled in."))
