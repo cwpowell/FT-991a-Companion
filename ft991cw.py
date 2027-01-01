@@ -367,8 +367,8 @@ class Sidetone:
         self.spot = False                     # SPOT: the tone is held on, to tune a signal to its pitch
         self._phase, self._level, self.rate = 0.0, 0.0, 48000
         self.device = None                    # the sound output; None is the system's default
-        self.mixed = lambda: False            # True while SPOT goes into the radio's sound (mix_spot), not out by itself
-        self._mix_phase, self._mix_level = 0.0, 0.0
+        self.mixed = lambda: False            # True while SPOT and text go into the radio's sound (mix), not out by themselves
+        self._mix_phase, self._mix_level, self._text = 0.0, 0.0, None
 
     def start(self):
         if self.stream is not None:
@@ -393,11 +393,12 @@ class Sidetone:
 
         try:
             # On a Mac every stream sets the buffer of the whole sound device, for the radio's sound too, and it stays so.
-            # "low" is 64 samples: 1.3 ms, in which Python cannot always be ready, and the radio's sound ticks. So 256.
+            # "low" is 64 samples: 1.3 ms, in which Python cannot always be ready, and the radio's sound ticks. So did 256,
+            # softly. 512 is what the device has by itself. Only a key or paddles need this stream while the radio's sound runs.
             latency = "low"
             if sys.platform == "darwin":
                 info = sd.query_devices(self.device, "output") if self.device is not None else sd.query_devices(kind="output")
-                latency = float(info["default_low_output_latency"]) + (256 - 64) / self.rate
+                latency = float(info["default_low_output_latency"]) + (512 - 64) / self.rate
             self.stream = sd.OutputStream(device=self.device, samplerate=self.rate, channels=1, dtype="float32", latency=latency,
                                           callback=callback)
             self.stream.start()
@@ -412,18 +413,38 @@ class Sidetone:
     def set_spot(self, on):
         self.spot = bool(on)
 
-    def mix_spot(self, frame, rate):
-        """SPOT added to a frame (16-bit, mono) of the radio's sound, which needs no stream of its own. Called by the
-        sound's own thread."""
-        target = 1.0 if self.spot else 0.0
-        if target == self._mix_level == 0.0:
+    def play_text(self, events):
+        """Sound these (seconds, key down?) events, from cw_morse_events, in the radio's sound. None or [] stops it."""
+        times, levels = [], []
+        for t, down in events or ():
+            times += [t, t + 0.005]                       # soft edges
+            levels += [0.0, 1.0] if down else [1.0, 0.0]
+        self._text = [times, levels, 0] if times else None
+
+    def mix(self, frame, rate):
+        """SPOT, and the text that is being sent, added to a frame (16-bit, mono) of the radio's sound. That needs no
+        stream of its own (see start). Called by the sound's own thread."""
+        text, level = self._text, self._mix_level
+        if text is None and not self.spot and level == 0.0:
             return frame
         import numpy as np
         x = np.frombuffer(frame, dtype=np.int16)
+        n = np.arange(len(x))
+        envelope = np.zeros(len(x))
+        if text is not None:
+            envelope = np.interp((text[2] + n) / rate, text[0], text[1], left=0.0, right=0.0)
+            text[2] += len(x)
+            if text[2] / rate > text[0][-1] and self._text is text:
+                self._text = None
+        if self.spot:
+            envelope = np.ones(len(x))
+        if abs(envelope[0] - level) > 0.05:               # switched on or off: not with a click
+            soft = np.minimum(n / (0.005 * rate), 1.0)
+            envelope = level + (envelope - level) * soft
         step = 2 * np.pi * self.pitch / rate
-        phase = self._mix_phase + step * np.arange(len(x))
-        tone = np.sin(phase) * np.linspace(self._mix_level, target, len(x)) * self.volume * 32767
-        self._mix_phase, self._mix_level = float((self._mix_phase + step * len(x)) % (2 * np.pi)), target
+        tone = np.sin(self._mix_phase + step * n) * envelope * self.volume * 32767
+        self._mix_phase = float((self._mix_phase + step * len(x)) % (2 * np.pi))
+        self._mix_level = float(envelope[-1]) if envelope[-1] > 0.001 else 0.0
         return np.clip(x + tone, -32768, 32767).astype(np.int16).tobytes()
 
     def set_volume_percent(self, percent):

@@ -134,7 +134,7 @@ class CwOperator:
         self.link = CwDaemonLink()
         self.sender = KeyEventSender()
         self.sidetone = Sidetone(self.pitch)
-        self.sidetone.mixed = self._spot_mixed
+        self.sidetone.mixed = self._mixed
         self.sidetone.set_volume_percent(self.volume)
         self.keyer = Keyer(self.sender, self.sidetone, log=host.log)
         self.keyer.gate = self.why_not
@@ -228,9 +228,13 @@ class CwOperator:
 
     def _play_text(self, text):
         """The daemon far away sends it; sound it here too, with the same timing."""
-        if self.vail_audio and self.key_on or not self._start_tone():
-            return
         self._tone_gen += 1
+        if self.vail_audio and self.key_on:
+            return
+        if self._mixed():
+            return self.sidetone.play_text(cw_morse_events(text, self.wpm)[0])
+        if not self._start_tone():
+            return
         gen, events = self._tone_gen, cw_morse_events(text, self.wpm)[0]
 
         def run():
@@ -247,6 +251,7 @@ class CwOperator:
     def stop(self):
         """Stop everything, at once: text, the keyer, the key at the radio and the sidetone."""
         self._tone_gen += 1
+        self.sidetone.play_text(None)
         self.keyer.abort()
         self.sender.abort()
         target = self.text_target()
@@ -472,7 +477,7 @@ class CwOperator:
             if not self.key_on:
                 self.sidetone.stop()
             return True, "SPOT off."
-        if not self._spot_mixed() and not self._start_tone(again=True):
+        if not self._mixed() and not self._start_tone(again=True):
             return False, self.sidetone.error or "there is no sound output"
         self.spot = True
         self.sidetone.set_spot(True)
@@ -481,8 +486,8 @@ class CwOperator:
             threading.Thread(target=self._ask_pitch, args=(radio,), daemon=True).start()
         return True, f"SPOT: a {self.pitch} Hz tone. Tune until the signal you hear matches it."
 
-    def _spot_mixed(self):
-        """True if SPOT is played in the radio's sound (Sidetone.mix_spot): then it needs no stream of its own, which on a
+    def _mixed(self):
+        """True if SPOT and text are played in the radio's sound (Sidetone.mix): then they need no stream of their own, which on a
         Mac would change the sound device's buffer for the radio's sound too."""
         audio = getattr(self.host, "audio", None)
         return audio is not None and audio.mix is not None and audio.running
@@ -544,8 +549,10 @@ class CwOperator:
             self.stop()                                       # never leave it sending unseen
             return "Stopped: the connection to the radio was lost."
         self._watch_key(now)
-        if self.spot and self.sidetone.stream is None and not self._spot_mixed():
-            self._start_tone()                                # the radio's sound has stopped: play it alone
+        if not self._mixed():                                 # the radio's sound has stopped
+            self.sidetone.play_text(None)
+            if self.spot and self.sidetone.stream is None:
+                self._start_tone()                            # SPOT goes on alone
         text, self.pending = self.pending, None
         if self._pending_pitch:
             hz, self._pending_pitch = self._pending_pitch, None

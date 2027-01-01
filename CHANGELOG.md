@@ -10,9 +10,9 @@ The panel has moved to Qt 6, to look and work like K3panel: `ft991a-companion.py
 - **The Function and Menu tabs** (`ft991tabs.py`): the radio's functions in five pages, and all 153 items of its menu.
 - **The window fits the screen.** The Radio tab is lower, on a low screen the tabs scroll, and the window stays above the Dock.
   It opens where and as large as you left it.
-- **Spot no longer makes the radio's sound tick** on a Mac. Its tone had a stream of its own, and every stream there sets the
+- **Spot and macros no longer make the radio's sound tick** on a Mac. Their tone had a stream of its own, and every stream there sets the
   buffer of the whole sound device, to 1.3 ms in this case, until the audio was restarted. It is now mixed into the radio's
-  sound. The CW sidetone, which needs its own, asks for 5 ms.
+  sound. The sidetone of a key or paddles, which needs its own, leaves the buffer at the device's usual 11 ms.
 - **Spot is on the Radio tab too**, the RF gain reads 0 to 100%, and the antenna tuner's button is yellow when it is bypassed.
 - **Installers** (`packaging/`): now of `ft991a-companion.py`, with Qt. The Windows one replaces FT-991A Panel. New: a program
   for Linux (`packaging/build-linux.sh`). On a Mac it needs macOS 13 or later. New test: `tests/test-qt-tabs.py`.

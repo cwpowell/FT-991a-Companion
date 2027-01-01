@@ -63,10 +63,14 @@ n = object.__new__(engine.Node); n.__dict__.update(raw_tap=None, nr=None, rxf=No
 frames = [np.full(480, 1000, np.int16).tobytes(), None]; n.jb = types.SimpleNamespace(pop=lambda: frames[0]); n.mix = lambda f: w.audio.mix(f, 48000)
 def play():
     out = bytearray(1920); n.out_cb(out, 480, None, None); return np.frombuffer(bytes(out), np.int16)[::2].astype(float)
-w.audio.node = n; w.audio.stop, real_stop = (lambda *a, **k: None), w.audio.stop; opened = []; op._start_tone = lambda again=False: opened.append(1) or True
+w.audio.report = lambda: (0, ""); w.audio.levels = lambda: (0.0, 0.0); w.audio.node = n; w.audio.stop, real_stop = (lambda *a, **k: None), w.audio.stop; opened = []; op._start_tone = lambda again=False: opened.append(1) or True
 say("without Spot the sound is as it came", set(play()) == {1000.0}); w.spot.click(); pump(0.3); y = np.concatenate([play() for _ in range(100)]); y = y[4800:] - 1000
 hz = np.abs(np.fft.rfft(y * np.hanning(len(y)))).argmax() * 48000 / len(y); say("Spot is mixed into the radio's sound, and opens no stream", w.spot.isChecked() and not opened and abs(hz - op.pitch) < 5, f"{hz} {op.pitch} {opened}")
 say("it has no steps in it", np.abs(np.diff(y)).max() < 1.1 * np.abs(y).max() * 2 * np.pi * op.pitch / 48000 + 2); say("the meters and taps do not get it", set(np.frombuffer(heard[-1], np.int16)) == {1000}); frames[0] = None; say("it goes on when the radio's sound has gaps", np.abs(play()).max() > 100)
+w.spot.click(); pump(0.2); play(); play(); say("off again, it is as it came", set(play()) == {0.0})
+op.why_not = lambda: None; op.link.message = lambda *a: None; op.wpm = 20; say("a macro is sent", op.send_text("EA E")[0]); y = np.abs(np.concatenate([play() for _ in range(130)])); on = np.convolve(y, np.ones(96) / 96, "same") > y.max() * 0.3; e = np.flatnonzero(np.diff(on.astype(int))) / 48000
+want = np.array([t for t, _d in engine.cw_morse_events("EA E", 20)[0]]) + 0.0025; say("heard in the radio's sound too, to the millisecond, with no stream", len(e) == len(want) and np.abs(e - want).max() < 0.0015 and not opened, f"{e} {want} {opened}")
+op.send_text("TTTTT"); [play() for _ in range(5)]; op.stop(); play(); say("Stop ends it", set(play()) == {0.0}); w.spot.click(); pump(0.2)
 w.audio.node = None; pump(0.3); say("the sound stops: Spot plays by itself", opened and w.spot.isChecked()); w.spot.click(); pump(0.3); w.audio.stop = real_stop
 
 print("--- 3. the Function tab")
