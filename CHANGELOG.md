@@ -10,6 +10,8 @@ The panel has moved to Qt 6, to look and work like K3panel: `ft991a-companion.py
 - **The Function and Menu tabs** (`ft991tabs.py`): the radio's functions in five pages, and all 153 items of its menu.
 - **The window fits the screen.** The Radio tab is lower, on a low screen the tabs scroll, and the window stays above the Dock.
   It opens where and as large as you left it.
+- **SSNR works again at once after you transmit**, in less than 0.1 s. When it was not calibrated it took the silence for the
+  noise, and let the noise through at full strength for a second and a half afterwards.
 - **Spot and macros no longer make the radio's sound tick** on a Mac. Their tone had a stream of its own, and every stream there sets the
   buffer of the whole sound device, to 1.3 ms in this case, until the audio was restarted. It is now mixed into the radio's
   sound. The sidetone of a key or paddles, which needs its own, leaves the buffer at the device's usual 11 ms.
@@ -33,7 +35,7 @@ The panel has moved to Qt 6, to look and work like K3panel: `ft991a-companion.py
   audio restarts, and it says when the mode has changed since.
 - **Logging**, in the CW window, as in K3panel (`ft991log.py`): an ADIF file, a logging program over UDP (as WSJT-X does)
   and N3FJP programs, by the Log button or `<LOG>` in a macro. The report goes with the mode, 59 by voice and 599 in CW
-  and data, and one that you type is kept. The frequency logged is the transmit one, in split and with XIT too. A macro
+  and data, and one that you type is kept. SSB is logged with its sideband, USB or LSB, as the submode. The frequency logged is the transmit one, in split and with XIT too. A macro
   profile can have a log file of its own. New test: `tests/test-qt-log.py`.
 - **The VFO displays** show no zeros in front. The VFO that transmits is light blue, and dark blue while it does.
 - **The TCI server**, on a Bridge tab, as in K3panel, for WSJT-Z, Subspace, FreeDV and other programs. It is the one of

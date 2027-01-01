@@ -30,7 +30,7 @@ from pathlib import Path
 
 LOG_ID = "FT-991A"                            # what a logging program calls us
 LOG_FILE = Path.home() / "ft991a_log.adi"
-LOG_DEFAULTS = dict(udp=True, udp_host="127.0.0.1", udp_port=2237, udp_id=LOG_ID, n3fjp=False,
+LOG_DEFAULTS = dict(udp=True, udp_host="127.0.0.1", udp_port=2237, udp_id=LOG_ID, sideband=True, n3fjp=False,
                     n3fjp_host="127.0.0.1", n3fjp_port=1100, adif=True, adif_path=str(LOG_FILE), grid="")
 
 LOG_BANDS = ((1.8, 2.0, "160m"), (3.5, 4.0, "80m"), (5.06, 5.45, "60m"), (7.0, 7.3, "40m"), (10.1, 10.15, "30m"),
@@ -111,11 +111,13 @@ def wx_status(ident, hz, mode, mycall, grid, call="", report=""):
             + off + _wx_text("") + off + off + struct.pack(">II", 0, 0) + _wx_text("Default") + _wx_text(""))
 
 
-def wx_logged(ident, q):
-    """Types 5 and 12, the contact itself and as ADIF. q is a contact made by make_contact()."""
+def wx_logged(ident, q, sideband=True):
+    """Types 5 and 12, the contact itself and as ADIF. q is a contact made by make_contact(). Type 5 has one field for
+    the mode: with sideband it says USB or LSB there, which QLog takes apart into SSB and the submode."""
     f = dict(q["fields"])
+    mode = f["submode"] if sideband and f["mode"] == "SSB" else f["mode"]
     five = (_wx_head(5, ident) + _wx_time(q["time"]) + _wx_text(f["call"]) + _wx_text("") + struct.pack(">Q", q["hz"])
-            + _wx_text(f["mode"]) + _wx_text(f["rst_sent"]) + _wx_text(f["rst_rcvd"]) + _wx_text(f["tx_pwr"] or "")
+            + _wx_text(mode) + _wx_text(f["rst_sent"]) + _wx_text(f["rst_rcvd"]) + _wx_text(f["tx_pwr"] or "")
             + _wx_text(f["comment"]) + _wx_text(f["name"]) + _wx_time(q["time"]) + _wx_text(f["operator"])
             + _wx_text(f["operator"]) + _wx_text(f["my_gridsquare"]) + _wx_text(f["stx"]) + _wx_text(f["srx"]))
     return five, _wx_head(12, ident) + _wx_text(adif_head() + q["record"])

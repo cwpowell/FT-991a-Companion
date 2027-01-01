@@ -55,6 +55,9 @@ say("N3FJP has it", until(lambda: n3) and n3[0].startswith("<CMD><ADDADIFRECORD>
 cw.call_entry.setText("K1ABC"); cw.call_entry.editingFinished.emit(); say("a typed call is announced, for a look-up", until(lambda: any(b"K1ABC" in g for g in kind(1)))); s = Stream(kind(1)[-1]); s.i = 12; say("status: the frequency and mode", (s.text(), s.get("Q"), s.text()) == ("FT-991A", 14025300, "CW")); cw.call_entry.clear()
 
 print("--- 2. the report goes with the mode")
+def five(snapshot, **k):
+    s = Stream(L.wx_logged("x", L.make_contact(snapshot, "W1AW"), **k)[0]); s.i = 12; s.text(); s.when(); s.text(); s.text(); s.get("Q"); return s.text()
+say("QSO Logged names the sideband", [five(dict(freq=7200000, mode=m)) for m in ("LSB", "USB", "CW")] == ["LSB", "USB", "CW"] and five(dict(freq=7200000, mode="LSB"), sideband=False) == "SSB")
 sim.mode = "2"; say("SSB: 59", until(lambda: cw.rst_entry.text() == cw.rst_r_entry.text() == "59", 4))
 cw.call_entry.setText("W2X"); cw.rst_r_entry.setText("56"); cw.log_contact(); r = records()[-1]; say("logged so, and 59 again afterwards", (r["rst_sent"], r["rst_rcvd"], r["mode"], r["submode"]) == ("59", "56", "SSB", "USB") and cw.rst_entry.text() == cw.rst_r_entry.text() == "59")
 cw.rst_entry.setText("57"); sim.mode = "3"; until(lambda: cw.rst_r_entry.text() == "599", 4); say("a report that was typed is left alone", cw.rst_entry.text() == "57"); cw.rst_entry.setText("")

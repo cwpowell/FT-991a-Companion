@@ -909,7 +909,7 @@ class CwWindow(QWidget):
             except OSError as exc:
                 return self._say(False, f"the log file could not be written ({exc}), so this contact was not logged")
         if c["udp"]:
-            self.log_sender.udp(c["udp_host"], c["udp_port"], *wx_logged(c["udp_id"], q))
+            self.log_sender.udp(c["udp_host"], c["udp_port"], *wx_logged(c["udp_id"], q, c["sideband"]))
         if c["n3fjp"]:
             self.log_sender.n3fjp(c["n3fjp_host"], c["n3fjp_port"], q["record"])
         f = dict(q["fields"])
@@ -963,16 +963,19 @@ class CwWindow(QWidget):
         line(4, "Address", "udp_host")
         line(5, "Port", "udp_port", True)
         line(6, "Name for this station", "udp_id")
-        check(7, "Send to an N3FJP program", "n3fjp")
-        line(8, "Address", "n3fjp_host")
-        line(9, "Port", "n3fjp_port", True)
-        line(10, "My grid", "grid")
+        check(7, "Say USB or LSB there, not SSB", "sideband")
+        w["sideband"].setToolTip("For QLog and N1MM. Switch it off for CQRLOG, which would log the mode as USB, not SSB. "
+                                 "The ADIF file always has both.")
+        check(8, "Send to an N3FJP program", "n3fjp")
+        line(9, "Address", "n3fjp_host")
+        line(10, "Port", "n3fjp_port", True)
+        line(11, "My grid", "grid")
         g.addWidget(self._note("Port 2237 is the usual one for QLog, CQRLOG and N1MM. In N3FJP, switch on its TCP API in "
-                               "Settings; the usual port is 1100."), 11, 0, 1, 2)
+                               "Settings; the usual port is 1100."), 12, 0, 1, 2)
         buttons = QDialogButtonBox(QDialogButtonBox.StandardButton.Ok | QDialogButtonBox.StandardButton.Cancel)
         buttons.accepted.connect(d.accept)
         buttons.rejected.connect(d.reject)
-        g.addWidget(buttons, 12, 0, 1, 2)
+        g.addWidget(buttons, 13, 0, 1, 2)
 
         def keep():
             new = {k: x.isChecked() if isinstance(x, QCheckBox) else x.value() if isinstance(x, QSpinBox) else

@@ -37,3 +37,14 @@ out = []
 for i in range(0, 48000, 960):
     d = noise(0.02, 300); out.append(np.frombuffer(b.process(d), np.int16).std())
 print("noise still cut after a transmit:", ok(np.mean(out[10:]) < 0.8 * 300))
+# 4. calibrated or not, the noise is cut again at once after a transmission that is noticed 0.4 s late
+def after(calibrated):
+    """(what SSNR leaves of the noise before a transmission, and from 0.1 to 0.4 s after it)"""
+    nr = fp.SpectralNR(rate, 8); nr.enabled = True
+    if calibrated: nr.build_profile(frames)
+    out = []
+    for i in range(1200):                                  # 10 ms each: 6 s of noise, 3 s of silence, 3 s of noise
+        nr.hold = 640 <= i < 1050; out.append(np.frombuffer(nr.process(noise(0.01, 3 if 600 <= i < 900 else 300)), np.int16))
+    y = np.concatenate(out).astype(float); return y[rate * 4:int(rate * 5.9)].std(), y[int(rate * 9.1):int(rate * 9.4)].std()
+for name, calibrated in (("calibrated", True), ("not calibrated", False)):
+    b, a = after(calibrated); print(f"{name}: no burst of noise after a transmission:", ok(a < 1.3 * b and b < 200), f"{b:.0f} {a:.0f}")

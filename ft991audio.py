@@ -1008,6 +1008,9 @@ class SpectralNR:
         self.enabled = False       # the on/off switch
         self.muted = False         # while calibrating, the speakers hear nothing
         self.hold = False          # while the radio transmits: the noise profile is not updated
+        self._past = []            # the noise estimates of the last second, one each 100 ms
+        self._held = None          # the one that is used while hold is on
+        self._frames = 0
         self.capture = None        # while calibrating: a list that gets every window's power
         self.calibrated = False
         self.noise = None
@@ -1081,14 +1084,32 @@ class SpectralNR:
         return s
 
     def _track(self, P):
-        """The noise power per bin."""
+        """The noise power per bin. While the radio transmits (hold) it stays as it was a second before: the news that it
+        transmits comes late, and by then the silence has already been taken for the noise."""
+        if self.hold and self.capture is None:
+            if self._held is None:
+                self._held = self._past[0] if self._past else self.noise
+                if self.calibrated:
+                    self.noise = self._held
+            if self._held is not None:
+                return self._held
+        elif self._held is not None:                   # receiving again: go on from what was held
+            if not self.calibrated:
+                self._ps = self._held / self.MIN_BIAS
+                self._sub, self._hist, self._count = self._ps.copy(), [self._ps], 0
+            self._held, self._past = None, [self._held]
+        Pn = self._learn(P)
+        self._frames += 1
+        if self._frames % 10 == 0:
+            self._past = self._past[-9:] + [Pn]
+        return Pn
+
+    def _learn(self, P):
         if self.calibrated:
             # follow slow changes (the receiver's AGC, say), only from bins that look like noise
             # (from the smoothed power, as the gain is judged against: following the raw power would
             # slowly make the profile spiky, and a steady line would then be cut far too little)
             Pn, Psm = self.noise, self._smooth(P)
-            if self.hold:                  # transmitting: the audio is sidetone or silence, not the
-                return Pn                  # noise, and learning it leaves the profile far too low
             quiet = Psm < 2.5 * Pn
             self.noise = np.where(quiet, 0.995 * Pn + 0.005 * Psm, Pn)
             return self.noise
@@ -1121,6 +1142,9 @@ class SpectralNR:
         a = a * self.alpha_k
         clean = np.maximum(Ps - a * Pn, self.beta * Pn)
         g = np.minimum(1.0, np.sqrt(clean / np.maximum(Ps, 1e-9)))
+        # Far below the noise is silence: the receiver is muted. Keep the gain at its floor, or the noise comes back at full
+        # strength for a moment when the receiver does.
+        g = np.where(Ps < 0.03 * Pn, min(1.0, np.sqrt(self.beta)), g)
         g = np.where(g > self.g_prev, self.g_att * self.g_prev + (1.0 - self.g_att) * g,
                      self.g_rel * self.g_prev + (1.0 - self.g_rel) * g)
         g = self._smooth(g)
@@ -1154,6 +1178,7 @@ class SpectralNR:
         self.alpha_k = self._smooth(1.0 + 0.3 * np.clip(v_k - 1.1, 0.0, 1.5))
         self.noise = self._smooth(mean)
         self.calibrated = True
+        self._past, self._held = [], None
         self.g_prev[:] = 1.0
         self.p_prev = None
         self.set_level(self.level)
@@ -1193,6 +1218,7 @@ class SpectralNR:
         self.noise = None
         self._ps = self._sub = None
         self._hist = []
+        self._past, self._held = [], None
         self._count = 0
         self.cond = 1.0
         self.alpha_k = np.ones(self.bins)
