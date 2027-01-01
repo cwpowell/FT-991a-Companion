@@ -66,10 +66,10 @@ def breaks(x, hz):
     """Places where a steady tone is not its own continuation: a gap, a repeat or a splice."""
     c = 2 * np.cos(2 * np.pi * hz / 48000); r = np.abs(x[2:] - c * x[1:-1] + x[:-2]); return int((r > 0.02).sum())
 
-print("--- 1. it was on in ft991a-panel.py, so it is on here")
+print("--- 1. it was on in version 1.9, so it is on here")
 say("the server runs, on its port", w.tci is not None and w.tci_port.value() == tci_port and w.tci_on.isChecked())
 until(lambda: w.state.text() == "Receiving")
-p = Program(); until(lambda: "start" in p.texts); say("a program connects, and is told all it needs", until(lambda: p.state.get("ready") is not None and "start" in p.texts) and p.state["vfo0"] == "14074000" and p.state["modulation"] == "usb" and any(t.startswith("protocol:ft991a-panel,2.0") for t in p.texts))
+p = Program(); until(lambda: "start" in p.texts); say("a program connects, and is told all it needs", until(lambda: p.state.get("ready") is not None and "start" in p.texts) and p.state["vfo0"] == "14074000" and p.state["modulation"] == "usb" and any(t.startswith("protocol:ft991a-companion,2.0") for t in p.texts))
 say("the Bridge tab says so", until(lambda: "1 program connected" in w.tci_note.text() and "flowing" in w.tci_note.text(), 4), w.tci_note.text())
 
 print("--- 2. what it hears")

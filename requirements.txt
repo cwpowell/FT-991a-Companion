@@ -1,17 +1,15 @@
-# The panel's Radio tab needs only Python 3 and tkinter.
-# These are for the Audio tab and the audio bridge:
+# What ft991a-companion.py needs, besides Python 3.9 or later:
+PyQt6
 sounddevice
-
-# Optional, for the noise reduction on the Audio tab (everything else works without it).
+# SSNR, the receive filter, and the audio of TCI programs
 numpy
 
 # Optional, for the Opus codec. It also needs the Opus library (libopus; opus.dll on Windows).
 opuslib
-# Optional, for the HaliKey MIDI key or paddles: python-rtmidi (it runs in a helper process, never in the panel).
+# Optional, for a HaliKey or Vail adapter: python-rtmidi (it runs in a helper process, never in the program itself).
 python-rtmidi
-# keying-daemon.py, on the radio's computer, needs pyserial (pip install pyserial); the panel does not.
-# Only for ft991a-companion.py, the Qt 6 version that is being built (ft991a-panel.py does not need it):
-PyQt6
-# ... and for its Knobs tab (ShuttleXpress, PowerMate):
+# Optional, for the Knobs tab (ShuttleXpress, PowerMate):
 hidapi
 evdev; sys_platform == "linux"
+
+# keying-daemon.py, on the radio's computer, needs pyserial (pip install pyserial).

@@ -18,7 +18,7 @@
 # SPDX-License-Identifier: GPL-3.0-or-later
 
 """
-fake-ft991a.py - a simulated Yaesu FT-991A for testing ft991a-panel.py's "Raw CAT" connection
+fake-ft991a.py - a simulated Yaesu FT-991A for testing ft991a-companion.py's "Raw CAT" connection
 without a radio.
 
 It listens on a TCP port and speaks the CAT subset the panel uses (ID, FA, IF, MD0, TX, PC,

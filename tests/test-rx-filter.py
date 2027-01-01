@@ -3,7 +3,7 @@
 # Copyright (C) 2026  Charles W. Powell, NK8O
 # SPDX-License-Identifier: GPL-3.0-or-later
 # (The full GPL notice is in the file LICENSE.)
-"""Tests for the receive audio filter in ft991a-panel.py (RxAudioFilter, and how FilterTab picks the settings for the
+"""Tests for the receive audio filter in ft991audio.py (RxAudioFilter, and how ft991link.filter_group picks the settings for the
 radio's mode): what it passes and what it takes out, its fixed delay, that "off" passes everything exactly, and that
 changing a setting makes no click. They need no window, no sound device and no radio. Needs numpy.
 
@@ -11,10 +11,8 @@ changing a setting makes no click. They need no window, no sound device and no r
 """
 import importlib.util, os, sys
 HERE = os.path.dirname(os.path.abspath(__file__)); ROOT = os.path.dirname(HERE); sys.path.insert(0, ROOT)
-def _load(name, filename):
-    spec = importlib.util.spec_from_file_location(name, os.path.join(ROOT, filename))
-    module = importlib.util.module_from_spec(spec); sys.modules[name] = module; spec.loader.exec_module(module); return module
-fp = _load("ft991a_panel", "ft991a-panel.py")
+import engine as fp
+import ft991link
 import numpy as np
 ok = lambda c: "OK" if c else "WRONG"
 RATE, BLOCK = 48000, 480                       # 10 ms blocks, as the audio engine hands them over
@@ -79,7 +77,7 @@ f = fp.RxAudioFilter(RATE); f.set_band(400, 800)
 print("   odd block lengths are fine:", ok(len(f.process(np.zeros(333, dtype=np.int16).tobytes())) == 666 and f.process(b"") == b""))
 
 print("--- 4. the settings for the radio's mode")
-G = fp.FilterTab.group_of
+G = ft991link.filter_group
 cases = {"USB": "SSB", "LSB": "SSB", "CW": "CW", "CWR": "CW", "AM": "AM", "AMN": "AM", "FM": "FM", "C4FM": "FM",
          "PKTUSB": "Data", "RTTY": "Data", None: None, "XYZ": None}
 print("   modes to groups:", ok(all(G(m) == g for m, g in cases.items())))

@@ -17,7 +17,7 @@ OLD = dict(host="127.0.0.1", port_cat=str(radio_port), backend="cat", audio_port
            cal_po_raw=[[125, 50], [250, 100]], band_memory={"40m": [7030000, "CW"]}, geometry2="1x1")
 old_file = os.path.join(HOME, ".ft991a-panel.json"); open(old_file, "w").write(json.dumps(OLD)); before = open(old_file).read()
 
-print("--- 1. it starts as ft991a-panel.py was left, and Connect brings the radio and its sound")
+print("--- 1. it starts as version 1.9 was left, and Connect brings the radio and its sound")
 w = M.MainWindow("test", types.SimpleNamespace(host=None, port=None, backend=None)); w.show()
 snap = lambda: w.radio.snapshot()
 say("it connects by itself", until(lambda: "Receiving" == w.state.text()), w.state.text())

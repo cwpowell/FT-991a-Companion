@@ -17,13 +17,13 @@
 #
 # SPDX-License-Identifier: GPL-3.0-or-later
 
-# Build "FT-991A Panel.app" and a .dmg for the Mac you are running this on.
+# Build "FT-991A Companion.app" and a .dmg for the Mac you are running this on.
 #   Apple Silicon Mac  ->  dist/ft-991a-apple-silicon-<version>.dmg
 #   Intel Mac          ->  dist/ft-991a-intel-<version>.dmg
 # A build only runs on the kind of Mac it was made on, so GitHub builds both (see
 # .github/workflows/build.yml). You can also run this by hand on your own Mac.
 #
-# You need: Python 3.12 from python.org (it includes Tk), and Apple's command line tools (a C compiler and
+# You need: Python 3.12 from python.org, and Apple's command line tools (a C compiler and
 # make: "xcode-select --install"), which build the Opus library. Homebrew and MacPorts are NOT needed.
 set -euo pipefail
 cd "$(dirname "$0")/.."
@@ -34,14 +34,11 @@ case "$(uname -m)" in
     *) echo "Unknown processor: $(uname -m)"; exit 1 ;;
 esac
 PYTHON="${PYTHON:-python3}"
-# the version number lives in ft991a-panel.py (set PANEL_VERSION to override it)
+# the version number lives in ft991a-companion.py (set PANEL_VERSION to override it)
 export PANEL_VERSION="${PANEL_VERSION:-$("$PYTHON" packaging/version.py)}"
-APP_NAME="FT-991A Panel"
+APP_NAME="FT-991A Companion"
 
 echo "== $LABEL build, version $PANEL_VERSION, $($PYTHON --version)"
-"$PYTHON" -c "import tkinter" 2>/dev/null || {
-    echo "This Python has no tkinter. Install Python 3.12 from https://www.python.org/downloads/ and retry."
-    exit 1; }
 
 # 1. the Opus library, which goes inside the app. It is built here from Xiph's own release, checked against its
 #    published SHA-256, rather than taken from Homebrew: Homebrew no longer supports Intel Macs (it would compile
@@ -86,11 +83,11 @@ VENV="build/venv-$LABEL"
 # shellcheck disable=SC1091
 . "$VENV/bin/activate"
 python -m pip install --quiet --upgrade pip
-python -m pip install --quiet pyinstaller sounddevice opuslib numpy python-rtmidi
+python -m pip install --quiet -r packaging/requirements.txt
 
 # 3. the app
 rm -rf "dist/$LABEL" "build/work-$LABEL"
-pyinstaller --noconfirm --clean --distpath "dist/$LABEL" --workpath "build/work-$LABEL" packaging/ft991a-panel.spec
+pyinstaller --noconfirm --clean --distpath "dist/$LABEL" --workpath "build/work-$LABEL" packaging/ft991a-companion.spec
 APP="dist/$LABEL/$APP_NAME.app"
 [ -d "$APP" ] || { echo "The app was not built"; exit 1; }
 
@@ -102,7 +99,7 @@ find "$APP" \( -name "libopus*" -o -name "libportaudio*" \) -exec ls -l {} \; ||
 codesign --force --deep --sign - "$APP"
 codesign --verify --deep "$APP" && echo "== signature ok (ad hoc)"
 
-# 5. check that everything really went into the app: Tk, PortAudio and Opus
+# 5. check that everything really went into the app: Qt, PortAudio, Opus and the rest
 mkdir -p build
 SELFTEST="build/selftest-$LABEL.txt"
 if ! "$APP/Contents/MacOS/$APP_NAME" --selftest "$SELFTEST"; then
@@ -128,7 +125,7 @@ ln -s /Applications "$STAGE/Applications"
 DMG="dist/ft-991a-$LABEL-$PANEL_VERSION.dmg"
 rm -f dist/ft-991a-"$LABEL"*.dmg
 for attempt in 1 2 3; do
-    if hdiutil create -volname "FT-991A Panel" -srcfolder "$STAGE" -ov -format UDZO "$DMG"; then
+    if hdiutil create -volname "FT-991A Companion" -srcfolder "$STAGE" -ov -format UDZO "$DMG"; then
         break
     fi
     echo "hdiutil failed (attempt $attempt of 3)"

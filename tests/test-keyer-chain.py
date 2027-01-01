@@ -11,10 +11,8 @@ jitter buffer, a straight key).
 """
 import importlib.util, os, sys
 HERE = os.path.dirname(os.path.abspath(__file__)); ROOT = os.path.dirname(HERE); sys.path.insert(0, ROOT)
-def _load(name, filename):
-    spec = importlib.util.spec_from_file_location(name, os.path.join(ROOT, filename))
-    module = importlib.util.module_from_spec(spec); sys.modules[name] = module; spec.loader.exec_module(module); return module
-fp = _load("ft991a_panel", "ft991a-panel.py")
+import engine as fp
+_load = fp.load
 import importlib.util, sys, time
 kd = _load("kd", "keying-daemon.py")
 ok = lambda c: "OK" if c else "WRONG"

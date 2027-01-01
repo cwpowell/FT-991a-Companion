@@ -12,15 +12,10 @@ from unittest import mock
 HERE = os.path.dirname(os.path.abspath(__file__)); ROOT = os.path.dirname(HERE)
 sys.path.insert(0, ROOT)
 ok = lambda c: "OK" if c else "WRONG"
-try:
-    import tkinter
-except ImportError:
-    for n in ("tkinter", "tkinter.messagebox", "tkinter.simpledialog", "tkinter.ttk"):
-        sys.modules[n] = mock.MagicMock()
 def load(name, path):
     s = importlib.util.spec_from_file_location(name, os.path.join(ROOT, path))
     m = importlib.util.module_from_spec(s); sys.modules[name] = m; s.loader.exec_module(m); return m
-fp = load("ft991a_panel", "ft991a-panel.py"); fake = load("fake_ft991a", "fake-ft991a.py")
+import engine as fp; fake = load("fake_ft991a", "fake-ft991a.py")
 
 def until(f, t=5.0):
     end = time.time() + t

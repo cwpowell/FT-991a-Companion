@@ -12,14 +12,10 @@ from unittest import mock
 HERE = os.path.dirname(os.path.abspath(__file__)); ROOT = os.path.dirname(HERE)
 sys.path.insert(0, ROOT)
 ok = lambda c: "OK" if c else "WRONG"
-try:
-    import tkinter
-except ImportError:
-    for n in ("tkinter", "tkinter.messagebox", "tkinter.simpledialog", "tkinter.ttk"):
-        sys.modules[n] = mock.MagicMock()
-spec = importlib.util.spec_from_file_location("ft991a_panel", os.path.join(ROOT, "ft991a-panel.py"))
-fp = importlib.util.module_from_spec(spec); sys.modules["ft991a_panel"] = fp; spec.loader.exec_module(fp)
-import ft991tci                                      # must be importable next to the panel
+import engine as fp
+import ft991tci
+from ft991main import TciView
+def dbm(p): return TciView.s_meter_dbm(types.SimpleNamespace(w=types.SimpleNamespace(radio=p.radio, s9=lambda: p.s9_raw)))
 
 class Radio:
     units = "raw"
@@ -36,7 +32,7 @@ def panel(radio=None, n=None):
     p = types.SimpleNamespace(audio_node=n, radio=radio or Radio(), ptt_down=False, tune_deadline=0.0,
                               nr_cal=types.SimpleNamespace(active=False), cw_window=None,
                               tci_meter=(12.5, 1.4), s9_raw=100, s_meter_dbm=None)
-    p.s_meter_dbm = lambda: fp.Panel.s_meter_dbm(p)
+    p.s_meter_dbm = lambda: dbm(p)
     return p
 
 # 1. no audio running: refuses with a reason
@@ -65,11 +61,11 @@ p.radio.s["tuning"] = True; print("tune: operator keying:          ", ok(h.opera
 p.nr_cal.active = True; print("calibration: operator keying:   ", ok(h.operator_keying())); p.nr_cal.active = False
 # 8. S meter in dBm
 p = panel(); p.radio.s["s_raw"] = 100
-print("raw S9 = -73 dBm:               ", ok(abs(h.s_dbm() - 0) >= 0 and abs(fp.Panel.s_meter_dbm(p) + 73) < 0.01))
-p.radio.s["s_raw"] = 0; print("raw 0 = about -127 dBm:         ", ok(abs(fp.Panel.s_meter_dbm(p) + 127) < 0.01))
-p.radio.s["s_raw"] = 255; print("raw max = S9+60 = -13 dBm:      ", ok(abs(fp.Panel.s_meter_dbm(p) + 13) < 0.01))
-p.radio.units = "hamlib"; p.radio.s["s_db"] = 20; print("hamlib +20 dB = -53 dBm:        ", ok(fp.Panel.s_meter_dbm(p) == -53))
-p.radio.s["s_db"] = None; print("hamlib unknown = -127:          ", ok(fp.Panel.s_meter_dbm(p) == -127))
+print("raw S9 = -73 dBm:               ", ok(abs(h.s_dbm() - 0) >= 0 and abs(dbm(p) + 73) < 0.01))
+p.radio.s["s_raw"] = 0; print("raw 0 = about -127 dBm:         ", ok(abs(dbm(p) + 127) < 0.01))
+p.radio.s["s_raw"] = 255; print("raw max = S9+60 = -13 dBm:      ", ok(abs(dbm(p) + 13) < 0.01))
+p.radio.units = "hamlib"; p.radio.s["s_db"] = 20; print("hamlib +20 dB = -53 dBm:        ", ok(dbm(p) == -53))
+p.radio.s["s_db"] = None; print("hamlib unknown = -127:          ", ok(dbm(p) == -127))
 # 9. RadioRef follows a replaced radio
 pp = types.SimpleNamespace(radio=Radio(freq=1)); ref = fp.RadioRef(pp); pp.radio = Radio(freq=2)
 print("RadioRef follows the new radio: ", ok(ref.snapshot()["freq"] == 2))

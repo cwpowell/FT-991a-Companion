@@ -19,7 +19,7 @@
 
 """
 fake-rigctld.py - a stand-in for Hamlib's rigctld (plain-text protocol) for testing
-ft991a-panel.py without a radio.
+ft991a-companion.py without a radio.
 
   python3 fake-rigctld.py --port 4532            # then run the panel against 127.0.0.1:4532
   python3 fake-rigctld.py --port 4532 --demo     # also keys "PTT" for 5 s out of every 15 s

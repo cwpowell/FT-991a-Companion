@@ -1,6 +1,6 @@
 name: Build installers
 
-# Builds the macOS disk images (Apple Silicon and Intel) and the Windows program and installer
+# Builds the macOS disk images (Apple Silicon and Intel), the Windows program and installer, and the Linux program
 # on GitHub's own machines, because each can only be built on its own kind of computer.
 #
 # Run it from the Actions tab: "Build installers", then "Run workflow".
@@ -10,7 +10,7 @@ on:
   workflow_dispatch:
     inputs:
       version:
-        description: "Version number (leave empty to use the one in ft991a-panel.py)"
+        description: "Version number (leave empty to use the one in ft991a-companion.py)"
         required: false
         default: ""
       commit_files:
@@ -48,7 +48,7 @@ jobs:
           if [ -z "$V" ] && [ "${{ github.ref_type }}" = "tag" ]; then V="${{ github.ref_name }}"; fi
           V="${V#v}"
           if [ -n "$V" ] && [ "$V" != "$S" ]; then
-            echo "::error::The version asked for ($V) is not the one in ft991a-panel.py ($S). Leave the Version box empty, or change __version__ in ft991a-panel.py first."
+            echo "::error::The version asked for ($V) is not the one in ft991a-companion.py ($S). Leave the Version box empty, or change __version__ in ft991a-companion.py first."
             exit 1
           fi
           echo "PANEL_VERSION=$S" >> "$GITHUB_ENV"
@@ -79,7 +79,7 @@ jobs:
           if [ -z "$V" ] && [ "${{ github.ref_type }}" = "tag" ]; then V="${{ github.ref_name }}"; fi
           V="${V#v}"
           if [ -n "$V" ] && [ "$V" != "$S" ]; then
-            echo "::error::The version asked for ($V) is not the one in ft991a-panel.py ($S). Leave the Version box empty, or change __version__ in ft991a-panel.py first."
+            echo "::error::The version asked for ($V) is not the one in ft991a-companion.py ($S). Leave the Version box empty, or change __version__ in ft991a-companion.py first."
             exit 1
           fi
           echo "PANEL_VERSION=$S" >> "$GITHUB_ENV"
@@ -96,12 +96,50 @@ jobs:
       - uses: actions/upload-artifact@v7
         with:
           name: windows
-          path: dist/FT-991A-Panel-*.exe      # the program and the installer, both with the version in the name
+          path: dist/FT-991A-Companion-*.exe      # the program and the installer, both with the version in the name
+          if-no-files-found: error
+
+  linux:
+    name: Linux
+    # the oldest Ubuntu that GitHub has: a program built here also runs on newer systems (glibc 2.35, Mint 21 and later)
+    runs-on: ubuntu-22.04
+    steps:
+      - uses: actions/checkout@v6
+      - uses: actions/setup-python@v6
+        with:
+          python-version: "3.12"
+      - name: Version number
+        shell: bash
+        run: |
+          S="$(python3 packaging/version.py)"
+          V="${{ github.event.inputs.version }}"
+          if [ -z "$V" ] && [ "${{ github.ref_type }}" = "tag" ]; then V="${{ github.ref_name }}"; fi
+          V="${V#v}"
+          if [ -n "$V" ] && [ "$V" != "$S" ]; then
+            echo "::error::The version asked for ($V) is not the one in ft991a-companion.py ($S). Leave the Version box empty, or change __version__ in ft991a-companion.py first."
+            exit 1
+          fi
+          echo "PANEL_VERSION=$S" >> "$GITHUB_ENV"
+      - name: Libraries
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y xvfb libportaudio2 libopus0 libegl1 libgl1 libxkbcommon-x11-0 libdbus-1-3 \
+            libxcb-cursor0 libxcb-icccm4 libxcb-image0 libxcb-keysyms1 libxcb-randr0 libxcb-render-util0 \
+            libxcb-shape0 libxcb-xinerama0 libxcb-xkb1
+      - name: Build the program
+        run: bash packaging/build-linux.sh
+      - name: Self-test report
+        if: always()
+        run: cat build/selftest-linux.txt || true
+      - uses: actions/upload-artifact@v7
+        with:
+          name: linux
+          path: dist/*.tar.gz
           if-no-files-found: error
 
   publish:
     name: Collect the files
-    needs: [macos, windows]
+    needs: [macos, windows, linux]
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v6
@@ -116,7 +154,7 @@ jobs:
           if [ -z "$V" ] && [ "${{ github.ref_type }}" = "tag" ]; then V="${{ github.ref_name }}"; fi
           V="${V#v}"
           if [ -n "$V" ] && [ "$V" != "$S" ]; then
-            echo "::error::The version asked for ($V) is not the one in ft991a-panel.py ($S). Leave the Version box empty, or change __version__ in ft991a-panel.py first."
+            echo "::error::The version asked for ($V) is not the one in ft991a-companion.py ($S). Leave the Version box empty, or change __version__ in ft991a-companion.py first."
             exit 1
           fi
           echo "PANEL_VERSION=$S" >> "$GITHUB_ENV"
@@ -146,6 +184,6 @@ jobs:
         run: |
           TAG="v$PANEL_VERSION"
           gh release create "$TAG" artifacts/* --draft \
-            --title "FT-991A Panel $PANEL_VERSION" \
-            --notes "Installers for macOS (Apple Silicon and Intel) and Windows." \
+            --title "FT-991A Companion $PANEL_VERSION" \
+            --notes "Installers for macOS (Apple Silicon and Intel) and Windows, and a program for Linux." \
             || gh release upload "$TAG" artifacts/* --clobber

@@ -26,7 +26,7 @@ import ft991audio as A
 from ft991audio import (FILTER_GROUPS, HAVE_NUMPY, LATENCY_CHOICES, Node, RxAudioFilter, SpectralNR, check_args,
                         level_pct, make_args, pct_to_db)
 
-OPUS_WIDTHS = {"narrow": "nb", "wide": "wb", "super-wide": "swb", "full": "fb"}     # as ft991a-panel.py saves them
+OPUS_WIDTHS = {"narrow": "nb", "wide": "wb", "super-wide": "swb", "full": "fb"}     # as versions 1.x saved them
 
 
 def audio_whole(value, default, lo, hi):
@@ -42,7 +42,7 @@ def filter_group(mode):
 
 
 class AudioLink:
-    """settings (a dict that is kept between runs) uses the names of ft991a-panel.py. log may be called from any thread."""
+    """settings (a dict that is kept between runs) uses the names of versions 1.x. log may be called from any thread."""
 
     def __init__(self, settings, log):
         self.cfg, self.log = settings, lambda text: log("Audio: " + text)
@@ -246,7 +246,7 @@ class AudioLink:
         self._drops = [d for d in self._drops if now - d[0] < 60] + [(now, st["underruns"])]
         if not self.linked:
             return False, ("Nothing comes from the bridge. Is audio-bridge.py running on the radio's computer, with the "
-                           "same codec? It serves one panel at a time, so close ft991a-panel.py.")
+                           "same codec? It serves one panel at a time: is another one open?")
         text = (f"Receiving. Queue {st['buf'] * node.args.frame_ms} of {node.args.jitter_ms} ms; dropouts in the last "
                 f"minute: {st['underruns'] - self._drops[0][1]}; packets lost: {st['lost']} of {st['rx'] + st['lost']}.")
         return True, text + ("" if self.has_mic else " Listening only.")

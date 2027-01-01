@@ -25,10 +25,10 @@ import time
 import types
 from pathlib import Path
 
-from PyQt6.QtCore import Qt, QTimer
+from PyQt6.QtCore import QByteArray, Qt, QTimer
 from PyQt6.QtGui import QKeySequence, QShortcut
-from PyQt6.QtWidgets import (QApplication, QCheckBox, QComboBox, QGridLayout, QGroupBox, QHBoxLayout, QLabel, QLineEdit,
-                             QPlainTextEdit, QPushButton, QSlider, QSpinBox, QTabWidget, QVBoxLayout, QWidget)
+from PyQt6.QtWidgets import (QApplication, QCheckBox, QComboBox, QFrame, QGridLayout, QGroupBox, QHBoxLayout, QLabel,
+                             QLineEdit, QMessageBox, QPlainTextEdit, QPushButton, QScrollArea, QSlider, QSpinBox, QTabWidget, QVBoxLayout, QWidget)
 
 from ft991audio import (AUDIO_OK, FILTER_GROUPS, FILTER_MIN_WIDTH, HAVE_NUMPY, HAVE_OPUS, LATENCY_CHOICES, NR_LEVELS,
                         NoiseCalibrator)
@@ -38,7 +38,8 @@ from ft991cwwin import CwWindow
 from ft991link import AudioLink, audio_whole, filter_group, play_test_tone
 from ft991tci import RadioRef, TciBridge, TciHost
 from ft991knobs import PowerMate, ShuttleXpress
-from ft991widgets import FrequencyDisplay, MeterBar, RadioFunctions, WheelGuard, WheelLabel
+from ft991tabs import FunctionTab, MenuTab
+from ft991widgets import (TIGHT_BOXES, FrequencyDisplay, MeterBar, OneLine, RadioFunctions, WheelGuard, WheelLabel)
 
 SETTINGS_FILE = Path.home() / ".ft991a-companion.json"
 OLD_SETTINGS = (Path.home() / ".ft991a-panel.json", Path.home() / ".ft991a_panel.json")
@@ -63,7 +64,7 @@ S9_RAW = 128                      # the S meter's reading at S9, unless it was c
 
 
 def load_settings():
-    """This program's settings, or ft991a-panel.py's the first time."""
+    """This program's settings, or those of versions 1.x the first time."""
     for path in (SETTINGS_FILE,) + OLD_SETTINGS:
         try:
             data = json.loads(path.read_text(encoding="utf-8"))
@@ -181,15 +182,21 @@ class MainWindow(QWidget):
         self.shuttle, self.powermate = ShuttleXpress(), PowerMate()
         self.ring, self.ring_ticks = 0, 0
         self.pm_down_at, self.pm_moved, self.pm_fine = 0.0, False, False
+        self.fitted = False
+        QApplication.instance().setStyleSheet(TIGHT_BOXES)
         self.setWindowTitle(title)
+        if self.cfg.get("win_geom"):
+            self.restoreGeometry(QByteArray.fromBase64(str(self.cfg["win_geom"]).encode("ascii", "ignore")))
         lay = QVBoxLayout(self)
         lay.setContentsMargins(6, 4, 6, 4)
         lay.setSpacing(4)
         self.tabs = QTabWidget()
-        self.tabs.addTab(self._radio_tab(), "Radio")
-        self.tabs.addTab(self._audio_tab(), "Audio")
-        self.tabs.addTab(self._knobs_tab(), "Knobs")
-        self.tabs.addTab(self._bridge_tab(), "Bridge")
+        self.radio_tab = self._scrolled(self._radio_tab())
+        self.functions_tab, self.menu_tab = FunctionTab(self), MenuTab(self)
+        for page, name in ((self.radio_tab, "Radio"), (self._scrolled(self.functions_tab), "Function"),
+                           (self.menu_tab, "Menu"), (self._scrolled(self._audio_tab()), "Audio"),
+                           (self._scrolled(self._knobs_tab()), "Knobs"), (self._scrolled(self._bridge_tab()), "Bridge")):
+            self.tabs.addTab(page, name)
         self.server_tab = self._server_tab(args)
         self.tabs.addTab(self.server_tab, "Server")
         lay.addWidget(self.tabs)
@@ -205,9 +212,7 @@ class MainWindow(QWidget):
         row.addStretch(1)
         row.addWidget(self.connect_btn)
         lay.addLayout(row)
-        self.status = QLabel("Not connected.")
-        self.status.setStyleSheet("color: gray;")
-        self.status.setWordWrap(True)
+        self.status = OneLine("Not connected.")
         lay.addWidget(self.status)
         self.guards = [WheelGuard(self.tabs.widget(i)) for i in range(self.tabs.count())]
         for b in self.findChildren(QPushButton):
@@ -247,6 +252,45 @@ class MainWindow(QWidget):
         """What came of something. It is never a dialog."""
         self.log(text if ok else f"Not done: {text}")
         return ok
+
+    def ask(self, title, text):
+        """True if the operator agrees."""
+        ok = QMessageBox.StandardButton.Ok
+        return QMessageBox.warning(self, title, text + "\n\nChange it anyway?", ok | QMessageBox.StandardButton.Cancel,
+                                   QMessageBox.StandardButton.Cancel) == ok
+
+    # ---- the window's size -----------------------------------------------------------------------------------------
+    @staticmethod
+    def _scrolled(page):
+        """A page that scrolls when the screen is too low for it, and looks the same when it is not."""
+        area = QScrollArea()
+        area.setWidgetResizable(True)
+        area.setFrameShape(QFrame.Shape.NoFrame)
+        area.setHorizontalScrollBarPolicy(Qt.ScrollBarPolicy.ScrollBarAlwaysOff)
+        area.setWidget(page)
+        for w in (page, area.viewport()):
+            w.setAutoFillBackground(False)
+        area.setMinimumWidth(page.minimumSizeHint().width() + area.verticalScrollBar().sizeHint().width())
+        return area
+
+    def fit_to_screen(self):
+        """As high as the Radio tab needs, or as it was left, but always inside what the Dock and the menu bar leave."""
+        room = self.screen().availableGeometry()
+        frame = self.frameGeometry().size() - self.size()
+        if not self.cfg.get("win_geom"):
+            page = self.radio_tab.widget()
+            around = self.height() - self.radio_tab.viewport().height()
+            self.resize(max(self.minimumSizeHint().width(), 480), page.sizeHint().height() + around)
+        self.resize(min(self.width(), room.width() - frame.width()), min(self.height(), room.height() - frame.height()))
+        at = self.frameGeometry()
+        self.move(max(room.left(), min(at.left(), room.right() + 1 - at.width())),
+                  max(room.top(), min(at.top(), room.bottom() + 1 - at.height())))
+
+    def showEvent(self, ev):
+        super().showEvent(ev)
+        if not self.fitted:
+            self.fitted = True
+            QTimer.singleShot(0, self.fit_to_screen)       # (its title bar is known only when it is on the screen)
 
     # ---- the Radio tab ----------------------------------------------------------------------------------------------
     @staticmethod
@@ -317,8 +361,10 @@ class MainWindow(QWidget):
         row = QHBoxLayout()
         self.split = self._button("Split", self._on_split, "Receive on VFO A, transmit on VFO B", check=True)
         self.cw_btn = self._button("CW", self.toggle_cw, "Open or close the CW window")
-        row.addWidget(self.split)
-        row.addWidget(self.cw_btn)
+        self.spot = self._button("Spot", self._on_spot, "A tone at the radio's CW pitch, here and not on the air: tune until "
+                                 "the signal you hear matches it. It is the SPOT of the CW window.", check=True)
+        for x in (self.split, self.cw_btn, self.spot):
+            row.addWidget(x)
         g.addLayout(row, 1, 2, 1, 4)
         row = QHBoxLayout()
         self.rit = self._button("RIT", lambda on: self._on_clarifier(rit=on), "Shift what you hear, not what you send",
@@ -352,6 +398,8 @@ class MainWindow(QWidget):
                                          ("rx", "Audio in"), ("mic", "Mic"))):
             self.meters[key] = MeterBar(name)
             g.addWidget(self.meters[key], i // 2, 2 * (i % 2), 1, 2)
+        self.preamp, self.att = QComboBox(), self._button("Atten", tip="The radio's attenuator", width=64)
+        self.preamp.setToolTip("The radio's receive preamplifier")
         self.vol_lbl, self.mic_lbl, self.rf_lbl = QLabel(), QLabel(), QLabel()
         self.vol = self._slider(0, 200, self.audio.volume, self._on_volume,
                                 "How loud the radio is here. The radio's own volume is not changed. 100% is as received.")
@@ -359,29 +407,21 @@ class MainWindow(QWidget):
                                 "How strongly this computer's microphone is sent")
         self.rf = QSlider(Qt.Orientation.Horizontal)
         self.rf.setToolTip("The radio's RF gain")
-        for r, (label, x, value) in enumerate((("Vol", self.vol, self.vol_lbl), ("Mic", self.mic, self.mic_lbl),
-                                               ("RF", self.rf, self.rf_lbl)), 3):
+        for r, col, label, x, value in ((3, 0, "Vol", self.vol, self.vol_lbl), (3, 2, "Mic", self.mic, self.mic_lbl),
+                                        (4, 0, "RF", self.rf, self.rf_lbl)):
             sub = QHBoxLayout()
             name = QLabel(label)
             name.setFixedWidth(28)
             value.setFixedWidth(42)
-            for y in (name, x, value):
+            for y in (name, x, value) + ((self.preamp, self.att) if x is self.rf else ()):
                 sub.addWidget(y)
-            g.addLayout(sub, r, 0, 1, 4)
-        self.preamp, self.att = QComboBox(), self._button("Atten", tip="The radio's attenuator")
-        self.preamp.setToolTip("The radio's receive preamplifier")
+            g.addLayout(sub, r, col, 1, 4 if x is self.rf else 2)
+        lay.addWidget(box)
         self.ptt = self._button("PTT", self._on_ptt, "Click to transmit, and again to stop. The space bar does the same.",
                                 check=True)
         self.ptt.setMinimumWidth(110)
         self.ptt.setStyleSheet("QPushButton { font-weight: bold; } "
                                "QPushButton:checked { background-color: #e53935; color: white; }")
-        row = QHBoxLayout()
-        row.addWidget(self.preamp)
-        row.addWidget(self.att)
-        row.addStretch(1)
-        row.addWidget(self.ptt)
-        g.addLayout(row, 6, 0, 1, 4)
-        lay.addWidget(box)
 
         box = QGroupBox("Noise")
         g = QGridLayout(box)
@@ -409,8 +449,7 @@ class MainWindow(QWidget):
             x.setMaximumWidth(62)
             row.addWidget(x)
         g.addLayout(row, 0, 0)
-        self.nr_note = self._note()
-        self.nr_note.setMinimumHeight(2 * self.nr_note.fontMetrics().lineSpacing())
+        self.nr_note = OneLine()
         g.addWidget(self.nr_note, 1, 0)
         lay.addWidget(box)
 
@@ -418,7 +457,8 @@ class MainWindow(QWidget):
         g = QGridLayout(box)
         self.tune_btn = self._button("ATU Tune", self._on_tune, "Tune the antenna tuner. The radio transmits a carrier.")
         self.atu = self._button("ATU", self._on_atu, "The antenna tuner: in line, or bypassed", check=True)
-        self.atu.setStyleSheet("QPushButton:checked { background-color: #66bb6a; color: black; }")
+        self.atu.setStyleSheet("QPushButton:checked { background-color: #66bb6a; color: black; }"
+                               "QPushButton:!checked:enabled { background-color: #ffd600; color: black; }")     # bypassed
         self.power_lbl = QLabel("PWR —")
         self.power_lbl.setFixedWidth(76)
         self.power = QSlider(Qt.Orientation.Horizontal)
@@ -428,12 +468,13 @@ class MainWindow(QWidget):
         self.power.sliderReleased.connect(lambda: self._on_power(self.power.value()))
         self.power.actionTriggered.connect(
             lambda _a: None if self.power.isSliderDown() else self._on_power(self.power.sliderPosition()))
-        g.addWidget(self.atu, 0, 0)
-        g.addWidget(self.tune_btn, 0, 1)
+        for col, x in enumerate((self.ptt, self.atu, self.tune_btn)):
+            g.addWidget(x, 0, col)
+            g.setColumnStretch(col, 1)
         row = QHBoxLayout()
         row.addWidget(self.power_lbl)
         row.addWidget(self.power)
-        g.addLayout(row, 1, 0, 1, 2)
+        g.addLayout(row, 1, 0, 1, 3)
         lay.addWidget(box)
         lay.addStretch(1)
         self.functions = RadioFunctions(
@@ -765,7 +806,7 @@ class MainWindow(QWidget):
                 self.tci_on.blockSignals(True)
                 self.tci_on.setChecked(False)
                 self.tci_on.blockSignals(False)
-                self.tci_note.setText(f"Could not start on port {port}: {exc}. Is ft991a-panel.py or another copy open?")
+                self.tci_note.setText(f"Could not start on port {port}: {exc}. Is another copy open?")
                 self.log(f"TCI: could not start on port {port}: {exc}")
                 return                                     # (it is tried again the next time the program starts)
             self.tci = tci
@@ -1266,7 +1307,7 @@ class MainWindow(QWidget):
         return w
 
     def _show_port(self, *_):
-        """Each kind of connection has its own port, kept under the names that ft991a-panel.py uses."""
+        """Each kind of connection has its own port, kept under the names of versions 1.x."""
         kind = BACKENDS[self.backend.currentText()]
         self.port_spin.setValue(audio_whole(self.cfg.get(f"port_{kind}"), 4532 if kind == "hamlib" else 4533, 1, 65535))
 
@@ -1314,6 +1355,9 @@ class MainWindow(QWidget):
             time.sleep(0.5 if self.nr_cal.active else 0.3)
         self._set_busy()
 
+    def _on_spot(self, on):
+        self.tell(*self.cw.op.set_spot(on))
+
     def toggle_cw(self):
         if self.cw.isVisible():
             self.cw.close()
@@ -1360,8 +1404,14 @@ class MainWindow(QWidget):
             elif not self.audio_wanted:
                 self.audio_note.setText("The audio is not running. Connect starts it with the radio.")
         self.cw_btn.setDown(self.cw.isVisible())
-        if self.isVisible() and self.tabs.currentIndex() == 0:
-            self.functions.refresh()
+        for b in (self.spot, self.cw.spot_btn):
+            if b.isChecked() != self.cw.op.spot:
+                b.setChecked(self.cw.op.spot)
+        if self.isVisible():
+            for page, what in ((self.radio_tab, self.functions), (self.functions_tab, self.functions_tab),
+                               (self.menu_tab, self.menu_tab)):
+                if page.isVisible():
+                    what.refresh()
 
     def _watch_transmit(self, s, now):
         if self.ptt_until and not self.radio.connected:
@@ -1508,6 +1558,7 @@ class MainWindow(QWidget):
             self.closing = True
             self.timer.stop()
             self.cfg["cw_open"] = self.cw.isVisible()
+            self.cfg["win_geom"] = bytes(self.saveGeometry().toBase64()).decode("ascii")
             self.shuttle.stop()
             self.powermate.stop()
             self.ring_timer.stop()

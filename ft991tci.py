@@ -39,7 +39,7 @@ Derived from k3panel's TCI server, k3tci.py (NK8O, GPL-3.0-or-later). Details of
 expects follow K4 Companion's TCI server by Dale Farnsworth (GPL-3.0-or-later).
 
 Only programs on this computer can connect: whatever connects can key the radio.
-No Tk here, and no calls into it: everything runs on this module's own threads.
+No Qt here, and no calls into it: everything runs on this module's own threads.
 """
 import base64
 import collections
@@ -396,7 +396,7 @@ class TciBridge:
 
     def _greet(self, c):
         # version 2.0 tells WSJT-Z K4 that "drive" sets the radio's RF power, in watts
-        for s in ('protocol:ft991a-panel,2.0;', 'device:FT-991A;', 'receive_only:false;',
+        for s in ('protocol:ft991a-companion,2.0;', 'device:FT-991A;', 'receive_only:false;',
                   'trx_count:1;', 'channels_count:2;', f'vfo_limits:{VFO_LOW},{VFO_HIGH};',
                   'if_limits:-24000,24000;',
                   'modulations_list:am,lsb,usb,cw,nfm,digl,digu;',
@@ -737,7 +737,7 @@ class RadioRef:
 
 class TciHost:
     """What ft991tci.py needs from the panel's audio engine and meters. Its methods run on the
-    TCI server's own threads, so nothing here touches Tk: it uses the audio Node and values that
+    TCI server's own threads, so nothing here touches Qt: it uses the audio Node and values that
     the panel's own tick stores. The panel (p) has: audio_node, radio, tci_meter, s_meter_dbm(), logq, ptt_down,
     tune_deadline, nr_cal and cw_window. A microphone is not needed: the audio is the program's."""
 

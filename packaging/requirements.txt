@@ -1,0 +1,11 @@
+# What the installers are built with (see build-macos.sh, build-windows.bat and build-linux.sh)
+pyinstaller
+PyQt6; sys_platform != "darwin"
+# PyQt6 6.12 is for macOS 14 and later only; 6.11 also runs on macOS 13
+PyQt6<6.12; sys_platform == "darwin"
+numpy
+sounddevice
+opuslib
+python-rtmidi
+hidapi
+evdev; sys_platform == "linux"

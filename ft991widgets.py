@@ -20,12 +20,17 @@
 own functions, and a guard that keeps the mouse wheel from changing a setting."""
 import time
 
-from PyQt6.QtCore import QEvent, QObject, Qt, pyqtSignal
-from PyQt6.QtGui import QFont
-from PyQt6.QtWidgets import (QAbstractButton, QComboBox, QDoubleSpinBox, QHBoxLayout, QLabel, QProgressBar, QSlider,
-                             QSpinBox, QWidget)
+from PyQt6.QtCore import QEvent, QObject, QSize, Qt, pyqtSignal
+from PyQt6.QtGui import QColor, QFont, QPainter
+from PyQt6.QtWidgets import (QAbstractButton, QComboBox, QDoubleSpinBox, QHBoxLayout, QLabel, QProgressBar,
+                             QSizePolicy, QSlider, QSpinBox, QWidget)
 
 from ft991cat import FN, FREQ_MAX, FREQ_MIN
+
+
+# As in K3panel: less room above and below the title of a box, so that the window fits a laptop's screen
+TIGHT_BOXES = ("QGroupBox { margin-top: 7px; padding-top: 4px; }"
+               "QGroupBox::title { subcontrol-origin: margin; subcontrol-position: top left; left: 7px; }")
 
 
 class WheelGuard(QObject):
@@ -137,6 +142,30 @@ class FrequencyDisplay(QWidget):
             super().keyPressEvent(ev)
 
 
+class OneLine(QLabel):
+    """A grey note that never takes more than one line. What does not fit is cut off, and is in its tool tip."""
+
+    def __init__(self, text=""):
+        super().__init__()
+        self.setSizePolicy(QSizePolicy.Policy.Ignored, QSizePolicy.Policy.Fixed)
+        self.setText(text)
+
+    def setText(self, text):
+        super().setText(text)
+        self.setToolTip(text)
+
+    def minimumSizeHint(self):
+        return QSize(40, self.fontMetrics().lineSpacing() + 2)
+
+    sizeHint = minimumSizeHint
+
+    def paintEvent(self, _ev):
+        p = QPainter(self)
+        p.setPen(QColor("gray"))
+        p.drawText(self.rect(), Qt.AlignmentFlag.AlignVCenter | Qt.AlignmentFlag.AlignLeft,
+                   self.fontMetrics().elidedText(" ".join(self.text().split()), Qt.TextElideMode.ElideRight, self.width()))
+
+
 class WheelLabel(QLabel):
     """A reading that the mouse wheel steps."""
     stepped = pyqtSignal(int)
@@ -227,6 +256,7 @@ class RadioFunctions:
             why = self.host.busy_reason()
         if why:
             self.tell(False, why)
+        if why or item["warn"] and value != item["opts"][0] and not self.host.ask(item["label"], item["warn"]):
             self.shown.clear()                        # put the control back
             return
         self.written[name] = (value, time.monotonic())

@@ -3,7 +3,7 @@
 # Copyright (C) 2026  Charles W. Powell, NK8O
 # SPDX-License-Identifier: GPL-3.0-or-later
 # (The full GPL notice is in the file LICENSE.)
-"""Tests for the audio buffer controls in ft991a-panel.py: the jitter buffer that can be resized while it plays (and
+"""Tests for the audio buffer controls in ft991audio.py: the jitter buffer that can be resized while it plays (and
 makes the change count at once), the sound device's own buffer choice (Low, Medium, High), and the engine's report.
 They need no window, no sound card and no radio.
 
@@ -11,10 +11,7 @@ They need no window, no sound card and no radio.
 """
 import importlib.util, os, sys
 HERE = os.path.dirname(os.path.abspath(__file__)); ROOT = os.path.dirname(HERE); sys.path.insert(0, ROOT)
-def _load(name, filename):
-    spec = importlib.util.spec_from_file_location(name, os.path.join(ROOT, filename))
-    module = importlib.util.module_from_spec(spec); sys.modules[name] = module; spec.loader.exec_module(module); return module
-fp = _load("ft991a_panel", "ft991a-panel.py")
+import engine as fp
 import ft991audio
 ok = lambda c: "OK" if c else "WRONG"
 F = b"\x01" * 4                                             # a frame; its content does not matter here

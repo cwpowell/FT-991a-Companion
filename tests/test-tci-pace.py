@@ -10,13 +10,12 @@ waiting: any faster, and the server's buffer overflows and pieces of the signal 
 import importlib.util, os, sys, threading, time
 from unittest import mock
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__))); sys.path.insert(0, ROOT)
-for n in ("tkinter", "tkinter.messagebox", "tkinter.simpledialog", "tkinter.ttk", "sounddevice"):
+for n in ("sounddevice",):
     try:
         __import__(n)
     except Exception:
         sys.modules[n] = mock.MagicMock()
-spec = importlib.util.spec_from_file_location("ft991a_panel", os.path.join(ROOT, "ft991a-panel.py"))
-fp = importlib.util.module_from_spec(spec); sys.modules["ft991a_panel"] = fp; spec.loader.exec_module(fp)
+import engine as fp
 
 class Sock:
     n = 0
