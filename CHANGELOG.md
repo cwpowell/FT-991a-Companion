@@ -1,6 +1,6 @@
 # Changelog
 
-## Unreleased
+## 2.0.2
 
 - **The CW button opened the CW window only if it was tapped very quickly.** It works with any click now, and also brings the
   window back when it is minimized.
