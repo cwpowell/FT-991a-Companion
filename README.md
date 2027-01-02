@@ -36,6 +36,7 @@ kept), **Copy report**, and a radio whose sound card is on this computer.
 - **Spot**: a tone at the radio's CW pitch, to tune a signal to.
 - S meter, power, ALC and SWR, and the levels of the sound in both directions.
 - **PTT** (the space bar does the same) with a time-out, the power, and the antenna tuner: green in line, yellow bypassed.
+- **Mute**: the radio is not played here, while FreeDV and other TCI programs still get its sound.
 - **SSNR**, a noise reduction on this computer, in what you hear. **Calibrate** tunes to a quiet frequency nearby, learns
   the noise, and comes back.
 - The window is never higher than the screen: on a low one the tabs scroll.

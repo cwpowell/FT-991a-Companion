@@ -40,6 +40,10 @@ w = M.MainWindow("t", args); w.show(); w.start_audio = lambda: None
 until(lambda: w.radio.connected and w.radio.snapshot()["mode"])
 logged = lambda text: text in w.log_box.toPlainText()
 
+from PyQt6.QtCore import Qt
+from PyQt6.QtTest import QTest
+def press(button, seconds):                                  # as a hand does it, while the panel refreshes itself
+    QTest.mousePress(button, Qt.MouseButton.LeftButton); pump(seconds); QTest.mouseRelease(button, Qt.MouseButton.LeftButton); pump(0.25)
 print("--- 1. the window fits the screen")
 bar = w.radio_tab.verticalScrollBar(); say("the Radio tab is whole", bar.maximum() == 0 and w.height() < 660, f"{w.height()} {bar.maximum()}")
 class Low:                                                   # a low screen, with a Dock
@@ -60,7 +64,7 @@ op._start_tone = lambda again=False: False; w.spot.click(); pump(0.3); say("no s
 
 import numpy as np
 n = object.__new__(engine.Node); n.__dict__.update(raw_tap=None, nr=None, rxf=None, out_gain=1.0, out_ch=2, out_peak=0, in_peak=0, txq=[], tap=None, dump_p=None, silence=bytes(960), silence_out=bytes(1920)); heard = []; n.tap = heard.append
-frames = [np.full(480, 1000, np.int16).tobytes(), None]; n.jb = types.SimpleNamespace(pop=lambda: frames[0]); n.mix = lambda f: w.audio.mix(f, 48000)
+frames = [np.full(480, 1000, np.int16).tobytes(), None]; n.muted = False; n.jb = types.SimpleNamespace(pop=lambda: frames[0]); n.mix = lambda f: w.audio.mix(f, 48000)
 def play():
     out = bytearray(1920); n.out_cb(out, 480, None, None); return np.frombuffer(bytes(out), np.int16)[::2].astype(float)
 w.audio.report = lambda: (0, ""); w.audio.levels = lambda: (0.0, 0.0); w.audio.node = n; w.audio.stop, real_stop = (lambda *a, **k: None), w.audio.stop; opened = []; op._start_tone = lambda again=False: opened.append(1) or True
@@ -71,12 +75,12 @@ w.spot.click(); pump(0.2); play(); play(); say("off again, it is as it came", se
 op.why_not = lambda: None; op.link.message = lambda *a: None; op.wpm = 20; say("a macro is sent", op.send_text("EA E")[0]); y = np.abs(np.concatenate([play() for _ in range(130)])); on = np.convolve(y, np.ones(96) / 96, "same") > y.max() * 0.3; e = np.flatnonzero(np.diff(on.astype(int))) / 48000
 want = np.array([t for t, _d in engine.cw_morse_events("EA E", 20)[0]]) + 0.0025; say("heard in the radio's sound too, to the millisecond, with no stream", len(e) == len(want) and np.abs(e - want).max() < 0.0015 and not opened, f"{e} {want} {opened}")
 op.send_text("TTTTT"); [play() for _ in range(5)]; op.stop(); play(); say("Stop ends it", set(play()) == {0.0}); w.spot.click(); pump(0.2)
+n.raw_tap = (tci := []).append; frames[0] = np.full(480, 1000, np.int16).tobytes(); w.spot.click(); pump(0.2); play(); play(); n.out_peak = 0; press(w.mute, 0.25)
+say("Mute: the radio is not heard", set(play()) == {0.0} and w.mute.isChecked() and w.mute.text() == "Muted"); say("TCI programs and the meter still get it", tci[-1] == frames[0] and n.out_peak == 1000)
+w.spot.click(); pump(0.2); play(); say("Spot is heard", np.abs(play()).max() > 100); say("and it is kept", json.load(open(M.SETTINGS_FILE)).get("audio_muted") is True and M.AudioLink(dict(audio_muted=True), print).muted)
+w.spot.click(); pump(0.2); play(); play(); press(w.mute, 0.25); say("off: heard again", set(play()) == {1000.0} and w.mute.text() == "Mute"); w.spot.click(); pump(0.2)
 w.audio.node = None; pump(0.3); say("the sound stops: Spot plays by itself", opened and w.spot.isChecked()); w.spot.click(); pump(0.3); w.audio.stop = real_stop
 
-from PyQt6.QtCore import Qt
-from PyQt6.QtTest import QTest
-def press(button, seconds):                                  # as a hand does it, while the panel refreshes itself
-    QTest.mousePress(button, Qt.MouseButton.LeftButton); pump(seconds); QTest.mouseRelease(button, Qt.MouseButton.LeftButton); pump(0.25)
 w.cw.hide(); pump(0.2); seen = []
 for seconds in (0.25, 0.25, 0.05, 0.4): press(w.cw_btn, seconds); seen.append((w.cw.isVisible(), w.cw_btn.isChecked()))
 say("the CW button opens and closes its window, with slow clicks too", seen == [(True, True), (False, False)] * 2, str(seen))

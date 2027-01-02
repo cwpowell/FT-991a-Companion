@@ -406,6 +406,12 @@ class MainWindow(QWidget):
                                 "How loud the radio is here. The radio's own volume is not changed. 100% is as received.")
         self.mic = self._slider(0, 200, self.audio.mic_level, self._on_mic_level,
                                 "How strongly this computer's microphone is sent")
+        self.mute = self._button("Mute", self._on_mute, "Do not play the radio on this computer. FreeDV, WSJT-Z and other "
+                                 "TCI programs still get its sound, and Spot and your CW sidetone are still heard.", check=True,
+                                 width=62)
+        self.mute.setStyleSheet("QPushButton:checked { background-color: #e53935; color: white; }")
+        self.mute.setChecked(self.audio.muted)
+        self.mute.setText("Muted" if self.audio.muted else "Mute")
         self.rf = QSlider(Qt.Orientation.Horizontal)
         self.rf.setToolTip("The radio's RF gain")
         for r, col, label, x, value in ((3, 0, "Vol", self.vol, self.vol_lbl), (3, 2, "Mic", self.mic, self.mic_lbl),
@@ -414,7 +420,7 @@ class MainWindow(QWidget):
             name = QLabel(label)
             name.setFixedWidth(28)
             value.setFixedWidth(42)
-            for y in (name, x, value) + ((self.preamp, self.att) if x is self.rf else ()):
+            for y in (name, x, value) + ((self.preamp, self.att) if x is self.rf else (self.mute,) if x is self.vol else ()):
                 sub.addWidget(y)
             g.addLayout(sub, r, col, 1, 4 if x is self.rf else 2)
         lay.addWidget(box)
@@ -1261,6 +1267,11 @@ class MainWindow(QWidget):
     def _on_volume(self, v):
         self.vol_lbl.setText(f"{v}%")
         self.audio.set_volume(v)
+
+    def _on_mute(self, on):
+        self.audio.set_muted(on)
+        self.mute.setText("Muted" if on else "Mute")
+        self.save_cfg()
 
     def _on_mic_level(self, v):
         self.mic_lbl.setText(f"{v}%")

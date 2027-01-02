@@ -1,5 +1,10 @@
 # Changelog
 
+## Unreleased
+
+- **Mute**, beside Vol on the Radio tab: the radio is not played on this computer, as when you listen to it in FreeDV. Programs
+  on TCI still get its sound, and the meters, Spot and the CW sidetone go on. It is kept when you quit.
+
 ## 2.0.2
 
 - **The CW button opened the CW window only if it was tapped very quickly.** It works with any click now, and also brings the

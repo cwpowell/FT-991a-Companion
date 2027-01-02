@@ -435,6 +435,7 @@ class Node:
         self.in_peak = 0   # peak-hold levels; a GUI may reset these to 0
         self.out_peak = 0
         self.tap = None    # panel addition: a function that also receives every played frame
+        self.muted = False    # panel addition: the radio is not played. Taps, meters and self.mix go on
         self.mix = None       # panel addition (SPOT): a function that adds to what is played, and nowhere else
         self.raw_tap = None   # panel addition (TCI): gets every frame from the jitter buffer, or None for a missing one
         self.ext_tx = False   # panel addition (TCI): another source sends the transmit audio, so the microphone is ignored
@@ -592,7 +593,9 @@ class Node:
                 f = self.rxf.process(f)
             if self.out_gain != 1.0:
                 f = _apply_gain(f, self.out_gain)
-            f2 = f if mix is None else mix(f)
+            f2 = self.silence if self.muted else f
+            if mix is not None:
+                f2 = mix(f2)
             outdata[:] = _dup_stereo(f2) if self.out_ch == 2 else f2
             p = _peak(f)
             if p > self.out_peak:
